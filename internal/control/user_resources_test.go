@@ -230,3 +230,69 @@ func TestPlanDefaultsAndSamePlanRenewalPreservePersonalSettings(t *testing.T) {
 		t.Fatal("monthly reset restored plan defaults or kept adjusted usage", e)
 	}
 }
+
+func TestNonSubscriptionExpiryIgnoresStaleNextReset(t *testing.T) {
+	f := newSecurityFixture(t)
+	ctx := context.Background()
+	var node int64
+	if e := f.p.QueryRow(ctx, "INSERT INTO nodes(name,token_hash) VALUES($1,$2) RETURNING id", Secret(), Secret()).Scan(&node); e != nil {
+		t.Fatal(e)
+	}
+	testAuthorize(t, f.p, f.user, node)
+	t.Cleanup(func() {
+		_, _ = f.p.Exec(ctx, "DELETE FROM grants WHERE node_id=$1", node)
+		_, _ = f.p.Exec(ctx, "DELETE FROM nodes WHERE id=$1", node)
+	})
+
+	now := time.Now().UTC().Truncate(time.Second)
+	future := now.Add(24 * time.Hour)
+	staleReset := now.Add(-1 * time.Hour)
+	if _, e := f.p.Exec(ctx, "UPDATE users SET subscription_managed=false,resource_expires_at=$2,next_reset_at=$3 WHERE id=$1", f.user, future, staleReset); e != nil {
+		t.Fatal(e)
+	}
+
+	stream := &StreamServer{Server: f.s}
+	report := &pb.AgentMessage{ProtocolVersion: 10, InstanceId: Secret(), RequestUsers: []int64{f.user}}
+	out, e := stream.exchange(ctx, f.p, node, report)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var own *pb.UserPolicy
+	for _, p := range out.Users {
+		if p.Id == f.user {
+			own = p
+			break
+		}
+	}
+	if own == nil || own.ExpiresUnix != future.Unix() {
+		t.Fatalf("non-subscription user used stale next_reset_at: got %+v, want expires=%d", own, future.Unix())
+	}
+
+	extended := now.Add(48 * time.Hour)
+	path := fmt.Sprintf("admin/users/%d", f.user)
+	change := map[string]any{"username": Secret(), "enabled": true, "plan_id": f.plan, "expires_at": extended.Format(time.RFC3339)}
+	securityStatus(t, f.request(f.admin, path, "PUT", change), 200)
+
+	var nextReset *time.Time
+	if e := f.p.QueryRow(ctx, "SELECT next_reset_at FROM users WHERE id=$1", f.user).Scan(&nextReset); e != nil {
+		t.Fatal(e)
+	}
+	if nextReset != nil {
+		t.Fatalf("expected next_reset_at cleared for non-subscription user, got %v", *nextReset)
+	}
+
+	out, e = stream.exchange(ctx, f.p, node, report)
+	if e != nil {
+		t.Fatal(e)
+	}
+	own = nil
+	for _, p := range out.Users {
+		if p.Id == f.user {
+			own = p
+			break
+		}
+	}
+	if own == nil || own.ExpiresUnix != extended.Unix() {
+		t.Fatalf("extended expiry not propagated: got %+v, want expires=%d", own, extended.Unix())
+	}
+}
