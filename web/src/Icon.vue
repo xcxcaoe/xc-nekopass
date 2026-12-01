@@ -14,6 +14,7 @@ const paths: Record<string, string> = {
  copy: 'M8 8h13v13H8zM16 8V3H3v13h5', edit: 'm4 16 12-12 4 4L8 20H4zm10-10 4 4M3 23h18',
  help: 'M12 2a10 10 0 1 0 0 20 10 10 0 1 0 0-20M9 8a3 3 0 0 1 6 0c0 3-3 2-3 6m0 3h.1',
  moon: 'M21 14A9 9 0 0 1 10 3 9 9 0 1 0 21 14Z', sun: 'M8 12a4 4 0 1 0 8 0 4 4 0 1 0-8 0M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2',
+ monitor: 'M3 4h18v13H3zM8 21h8M12 17v4',
  check: 'M4 12l5 5L20 6', menu: 'M3 6h18M3 12h18M3 18h18', close: 'm5 5 14 14M5 19 19 5', rename: 'M5 20 18 7l-4-4L1 16v4zm4-4 4 4M12 22h10',
 }
 </script>
