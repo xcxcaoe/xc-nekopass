@@ -43,12 +43,19 @@ Nekopass是一个开源免费的转发面板，设计参考了nyanpass，但是�
 - 兼容 nyanpass导出的规则格式，转发规则可以从nyanpass无缝迁移
 - 提供一键安装、CLI 服务管理，以及面板和节点在线更新。
 
+### 本分支修复与优化
+
+- 修复非订阅托管用户手动延期后因 `next_reset_at` 残留过期时间导致全节点拒接转发的 Bug；
+- 修复工单页面浅色模式下样式作用域泄漏导致全屏变粉的问题，并完善工单筛选框中文提示；
+- 登录页、注册页与控制台默认主题调整为跟随系统自适应，支持「跟随系统 / 浅色 / 深色」三态切换并优化浅色模式配色层次；
+- 安装脚本、在线更新器与默认节点下载源切换为 `xcxcaoe/xc-nekopass`。
+
 ## 安装面板
 
 Debian / Ubuntu，amd64 / arm64：
 
 ```bash
-wget https://github.com/hajidishu/nekopass/releases/latest/download/install-panel.sh -O install-panel.sh && sudo bash install-panel.sh
+wget https://github.com/xcxcaoe/xc-nekopass/releases/latest/download/install-panel.sh -O install-panel.sh && sudo bash install-panel.sh
 ```
 
 安装完成显示管理员账号和随机密码。网页默认 `8080`，节点控制端口 `9443`；网页 HTTPS 自行配置 Nginx。
