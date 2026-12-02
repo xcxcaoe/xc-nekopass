@@ -435,10 +435,19 @@ func (s *Server) redeemInstall(w http.ResponseWriter, r *http.Request) {
 	e = tx.QueryRow(ctx, "SELECT node_id,config FROM node_install_tickets WHERE token_hash=$1 AND used_at IS NULL AND expires_at>now() FOR UPDATE", Hash(token)).Scan(&id, &data)
 	if e != nil {
 		if errors.Is(e, pgx.ErrNoRows) {
-			fail(w, 401, "安装凭证已使用、已过期或不存在")
-		} else {
-			s.dbError(w, e)
+			resp, code, msg, gErr := s.redeemGroupInstall(ctx, tx, r, token, in.CurrentToken)
+			if gErr != nil {
+				s.dbError(w, gErr)
+				return
+			}
+			if code != 200 {
+				fail(w, code, msg)
+				return
+			}
+			writeJSON(w, 200, resp)
+			return
 		}
+		s.dbError(w, e)
 		return
 	}
 	var instance, hash, stored string

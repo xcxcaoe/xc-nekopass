@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 	pb "github.com/nekopass/nekopass/internal/protocol"
@@ -17,6 +18,8 @@ type nodeGroupMember struct {
 type nodeGroupInput struct {
 	Name                  string            `json:"name"`
 	Description           string            `json:"description"`
+	PublicAddress         string            `json:"public_address"`
+	IngressTLSPort        int               `json:"ingress_tls_port"`
 	Enabled               bool              `json:"enabled"`
 	SortOrder             int               `json:"sort_order"`
 	NodeIDs               []int64           `json:"node_ids"`
@@ -28,6 +31,13 @@ type nodeGroupInput struct {
 }
 
 func (v *nodeGroupInput) normalize() error {
+	v.PublicAddress = strings.TrimSpace(v.PublicAddress)
+	if len(v.PublicAddress) > 255 || strings.ContainsAny(v.PublicAddress, " \t\r\n/") {
+		return errors.New("入口域名无效")
+	}
+	if v.IngressTLSPort < 0 || v.IngressTLSPort > 65535 {
+		return errors.New("统一 TLS 入站端口无效")
+	}
 	if v.Strategy != "round_robin" && v.Strategy != "random" && v.Strategy != "least_connections" {
 		return errors.New("节点组负载策略无效")
 	}
@@ -67,7 +77,7 @@ type groupRuleDraft struct {
 
 // Reuse the single-exit TLS/capability checks for every candidate. Draft rules
 // are removed before the control message leaves the server.
-func appendGroupDrafts(ctx context.Context, tx pgx.Tx, out *pb.ControlMessage) ([]groupRuleDraft, error) {
+func appendGroupDrafts(ctx context.Context, tx pgx.Tx, nodeID int64, out *pb.ControlMessage) ([]groupRuleDraft, error) {
 	rules := map[int64]*pb.Rule{}
 	var ruleIDs, groupIDs []int64
 	for _, r := range out.Rules {
@@ -110,7 +120,7 @@ func appendGroupDrafts(ctx context.Context, tx pgx.Tx, out *pb.ControlMessage) (
 		r.HealthFailures = g.failures
 		r.HealthSuccesses = g.successes
 	}
-	rows, err = tx.Query(ctx, `SELECT o.rule_id,n.id,n.tunnel_public_host,n.tunnel_listen_port,l.token,n.tunnel_protocol,o.weight,o.role='standby' FROM rule_outbound_routes o JOIN rules r ON r.id=o.rule_id JOIN nodes n ON n.id=o.egress_node_id JOIN node_tunnel_links l ON l.ingress_node_id=r.node_id AND l.egress_node_id=n.id WHERE o.rule_id=ANY($1::bigint[]) AND n.protocol_version>=24 ORDER BY o.rule_id,n.id`, ruleIDs)
+	rows, err = tx.Query(ctx, `SELECT o.rule_id,n.id,n.tunnel_public_host,n.tunnel_listen_port,l.token,n.tunnel_protocol,o.weight,o.role='standby' FROM rule_outbound_routes o JOIN nodes n ON n.id=o.egress_node_id JOIN node_tunnel_links l ON l.ingress_node_id=$2 AND l.egress_node_id=n.id WHERE o.rule_id=ANY($1::bigint[]) AND n.protocol_version>=24 ORDER BY o.rule_id,n.id`, ruleIDs, nodeID)
 	if err != nil {
 		return nil, err
 	}

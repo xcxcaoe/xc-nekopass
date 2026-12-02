@@ -502,7 +502,7 @@ func (s *Server) nodeGroups(w http.ResponseWriter, r *http.Request) {
 	if !admin(w, r) {
 		return
 	}
-	rows, e := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.description,g.enabled,g.sort_order,g.strategy,g.health_interval_seconds,g.health_failures,g.health_successes,COALESCE((SELECT jsonb_agg(jsonb_build_object('node_id',node_id,'role',role,'weight',weight) ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'[]') AS members,COALESCE((SELECT array_agg(node_id ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'{}') AS node_ids,(SELECT count(*) FROM plan_node_groups WHERE group_id=g.id) AS plan_count FROM node_groups g ORDER BY g.sort_order,g.id`)
+	rows, e := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.description,g.public_address,g.ingress_tls_port,COALESCE(g.dns_config->>'enabled','false')='true' AS dns_enabled,g.dns_status,g.enabled,g.sort_order,g.strategy,g.health_interval_seconds,g.health_failures,g.health_successes,COALESCE((SELECT jsonb_agg(jsonb_build_object('node_id',node_id,'role',role,'weight',weight) ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'[]') AS members,COALESCE((SELECT array_agg(node_id ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'{}') AS node_ids,(SELECT count(*) FROM plan_node_groups WHERE group_id=g.id) AS plan_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled) AS ingress_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled AND n.last_seen>now()-interval '12 seconds') AS online_count FROM node_groups g ORDER BY g.sort_order,g.id`)
 	s.sendRows(w, rows, e)
 }
 func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
@@ -540,7 +540,7 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	tag, e := tx.Exec(ctx, "UPDATE node_groups SET name=$2,description=$3,enabled=$4,sort_order=$5,strategy=$6,health_interval_seconds=$7,health_failures=$8,health_successes=$9 WHERE id=$1", id, v.Name, v.Description, v.Enabled, v.SortOrder, v.Strategy, v.HealthIntervalSeconds, v.HealthFailures, v.HealthSuccesses)
+	tag, e := tx.Exec(ctx, "UPDATE node_groups SET name=$2,description=$3,enabled=$4,sort_order=$5,strategy=$6,health_interval_seconds=$7,health_failures=$8,health_successes=$9,public_address=$10,ingress_tls_port=$11 WHERE id=$1", id, v.Name, v.Description, v.Enabled, v.SortOrder, v.Strategy, v.HealthIntervalSeconds, v.HealthFailures, v.HealthSuccesses, v.PublicAddress, v.IngressTLSPort)
 	if e != nil {
 		s.dbError(w, e)
 		return
@@ -564,6 +564,16 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 			s.dbError(w, e)
 			return
 		}
+	}
+	if v.IngressTLSPort > 0 {
+		if e = ensureIngressGroupTLSInbounds(ctx, tx, id, v.IngressTLSPort); e != nil {
+			s.dbError(w, e)
+			return
+		}
+	}
+	if e = ensureIngressGroupTunnelLinks(ctx, tx, id); e != nil {
+		s.dbError(w, e)
+		return
 	}
 	if e = finishRules(ctx, tx); e != nil {
 		s.dbError(w, e)

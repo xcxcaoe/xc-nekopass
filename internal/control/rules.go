@@ -27,6 +27,7 @@ type RuleInput struct {
 	Protocol          string               `json:"protocol"`
 	UserID            int64                `json:"user_id"`
 	NodeID            int64                `json:"node_id"`
+	IngressGroupID    int64                `json:"ingress_group_id"`
 	EgressGroupID     int64                `json:"egress_group_id"`
 	EgressNodeID      int64                `json:"egress_node_id"`
 	Name              string               `json:"name"`
@@ -58,10 +59,17 @@ func (in *RuleInput) normalize() error {
 	if in.Protocol != "tcp" && (in.ProxyAccept != "" && in.ProxyAccept != "off" || in.ProxySend != "" && in.ProxySend != "off") {
 		return errors.New("UDP 规则暂不支持 Proxy Protocol")
 	}
-	if in.TLSInboundID < 0 {
-		return errors.New("TLS 入口无效")
+	if in.TLSInboundID < 0 || in.IngressGroupID < 0 || in.NodeID < 0 {
+		return errors.New("入口参数无效")
 	}
-	if in.TLSInboundID != 0 {
+	if (in.NodeID == 0) == (in.IngressGroupID == 0) {
+		return errors.New("请选择单个入口节点或入口节点组")
+	}
+	if in.IngressGroupID != 0 && in.TLSInboundID != 0 {
+		return errors.New("入口组规则无需指定单节点 TLS 入站")
+	}
+	isGroupTLS := in.IngressGroupID != 0 && len(in.SNINames) > 0 && in.ListenPort == 0
+	if in.TLSInboundID != 0 || isGroupTLS {
 		if in.Protocol != "tcp" {
 			return errors.New("TLS 入站仅支持 TCP")
 		}
@@ -93,7 +101,7 @@ func (in *RuleInput) normalize() error {
 	if in.SpeedMbps != 0 || in.IPLimit != 0 || in.ConnectionLimit != 0 {
 		return errors.New("规则限速、IP 和连接数限制跟随当前套餐")
 	}
-	if in.EgressGroupID < 0 || in.EgressGroupID != 0 && in.EgressNodeID != 0 || in.EgressNodeID < 0 || in.EgressNodeID == in.NodeID {
+	if in.EgressGroupID < 0 || in.EgressGroupID != 0 && in.EgressNodeID != 0 || in.EgressNodeID < 0 || (in.NodeID != 0 && in.EgressNodeID == in.NodeID) {
 		return errors.New("出口节点无效")
 	}
 	if len(in.Targets) == 0 && in.TargetHost != "" {
@@ -195,11 +203,11 @@ func putRule(ctx context.Context, tx pgx.Tx, actor store.User, id int64, in Rule
 			return 0, errors.New("目标 IP 位于管理员禁止的网段")
 		}
 	}
-	var oldNodeID int64
+	var oldNodeID, oldIngressGroupID int64
 	var oldProtocol string
 	if id != 0 {
 		var owner int64
-		if e := tx.QueryRow(ctx, "SELECT user_id,node_id,protocol FROM rules WHERE id=$1 AND ($2 OR user_id=$3) FOR UPDATE", id, actor.IsAdmin, actor.ID).Scan(&owner, &oldNodeID, &oldProtocol); e != nil {
+		if e := tx.QueryRow(ctx, "SELECT user_id,COALESCE(node_id,0),COALESCE(ingress_group_id,0),protocol FROM rules WHERE id=$1 AND ($2 OR user_id=$3) FOR UPDATE", id, actor.IsAdmin, actor.ID).Scan(&owner, &oldNodeID, &oldIngressGroupID, &oldProtocol); e != nil {
 			return 0, errors.New("规则不存在或无权操作")
 		}
 		if owner != in.UserID {
@@ -217,61 +225,12 @@ func putRule(ctx context.Context, tx pgx.Tx, actor store.User, id int64, in Rule
 	if !usable {
 		return 0, errors.New("用户已停用或到期")
 	}
-	var allowed bool
-	if e := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM user_nodes WHERE user_id=$1 AND node_id=$2)", in.UserID, in.NodeID).Scan(&allowed); e != nil {
-		return 0, e
-	}
-	if !allowed {
-		return 0, errors.New("用户没有此入口节点的权限")
-	}
-	var denyUDP bool
-	if e := tx.QueryRow(ctx, "SELECT ingress_enabled,deny_udp_ingress_creation FROM nodes WHERE id=$1", in.NodeID).Scan(&allowed, &denyUDP); e != nil {
-		return 0, e
-	}
-	if !allowed {
-		return 0, errors.New("此节点未启用入口功能，只能选择其他入口")
-	}
-	// This is an admission policy: existing UDP rules on this ingress remain usable.
-	// Copies, TCP-to-UDP changes and moves from another ingress need new admission.
-	if denyUDP && in.Protocol == "udp" && !(id != 0 && oldNodeID == in.NodeID && oldProtocol == "udp") {
-		return 0, errors.New("此节点禁止创建新的 UDP 入站规则，请选择其他入口")
-	}
-	if in.EgressGroupID != 0 {
-		if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM user_node_groups ug JOIN node_groups g ON g.id=ug.group_id AND g.enabled JOIN node_group_members m ON m.group_id=g.id AND m.role<>'disabled' JOIN nodes n ON n.id=m.node_id AND n.enabled AND n.tunnel_exit_enabled JOIN node_tunnel_links l ON l.egress_node_id=n.id AND l.ingress_node_id=$2 JOIN user_nodes un ON un.node_id=n.id AND un.user_id=$1 WHERE ug.user_id=$1 AND ug.group_id=$3 AND n.id<>$2 AND ($4='udp' OR n.tunnel_protocol NOT IN ('plain_udp','dtls_udp','random_udp')))`, in.UserID, in.NodeID, in.EgressGroupID, in.Protocol).Scan(&allowed); e != nil {
-			return 0, e
-		}
-		if !allowed {
-			return 0, errors.New("出口节点组无权限、没有可用出口或不支持当前转发类型")
-		}
-	} else if in.EgressNodeID == 0 {
-		if e := tx.QueryRow(ctx, "SELECT allow_direct FROM nodes WHERE id=$1", in.NodeID).Scan(&allowed); e != nil {
-			return 0, e
-		}
-		if !allowed {
-			return 0, errors.New("此入口不允许直转，请选择出口节点")
-		}
-	} else {
-		if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM node_tunnel_links l JOIN nodes n ON n.id=l.egress_node_id AND n.enabled AND n.tunnel_exit_enabled JOIN user_nodes u ON u.node_id=n.id AND u.user_id=$3 WHERE l.ingress_node_id=$1 AND l.egress_node_id=$2)`, in.NodeID, in.EgressNodeID, in.UserID).Scan(&allowed); e != nil {
-			return 0, e
-		}
-		if !allowed {
-			return 0, errors.New("出口节点未与该入口关联、不可用或用户无权使用")
-		}
-	}
-	if in.EgressNodeID != 0 {
-		var mode string
-		if err := tx.QueryRow(ctx, "SELECT tunnel_protocol FROM nodes WHERE id=$1", in.EgressNodeID).Scan(&mode); err != nil {
-			return 0, err
-		}
-		if tunnel.UDP(mode) && in.Protocol != "udp" {
-			return 0, errors.New("raw(udp) 出口只支持 UDP 转发")
-		}
-	}
 	if in.GroupID != 0 {
-		if e := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM rule_groups WHERE id=$1 AND user_id=$2)", in.GroupID, in.UserID).Scan(&allowed); e != nil {
+		var groupOwned bool
+		if e := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM rule_groups WHERE id=$1 AND user_id=$2)", in.GroupID, in.UserID).Scan(&groupOwned); e != nil {
 			return 0, e
 		}
-		if !allowed {
+		if !groupOwned {
 			return 0, errors.New("分组不属于该用户")
 		}
 	}
@@ -284,30 +243,86 @@ func putRule(ctx context.Context, tx pgx.Tx, actor store.User, id int64, in Rule
 			return 0, errors.New("规则数量已达上限")
 		}
 	}
-	if err := validateTLSRule(ctx, tx, &in, id); err != nil {
-		return 0, err
-	}
-	var portMin, portMax, reservedPort int
-	var exitMode string
-	if err := tx.QueryRow(ctx, "SELECT port_min,port_max,CASE WHEN tunnel_exit_enabled THEN tunnel_listen_port ELSE 0 END,tunnel_protocol FROM nodes WHERE id=$1", in.NodeID).Scan(&portMin, &portMax, &reservedPort, &exitMode); err != nil {
-		return 0, err
-	}
-	portConflict := false
-	for _, network := range tunnel.Networks(exitMode) {
-		if network == in.Protocol {
-			portConflict = true
+	if in.IngressGroupID != 0 {
+		if e := validateAndPrepareIngressGroupRule(ctx, tx, &in, id, oldIngressGroupID, oldProtocol); e != nil {
+			return 0, e
 		}
-	}
-	if portConflict && reservedPort != 0 && in.ListenPort == reservedPort {
-		return 0, errors.New("监听端口与节点的隧道端口冲突")
-	}
-	if in.ListenPort != 0 && (in.ListenPort < portMin || in.ListenPort > portMax) {
-		return 0, fmt.Errorf("监听端口须在节点允许范围 %d–%d 内", portMin, portMax)
-	}
-	if in.ListenPort == 0 && in.TLSInboundID == 0 {
-		// The rule transaction lock serializes allocation, including import and switch operations.
-		if e := tx.QueryRow(ctx, `SELECT p FROM generate_series($3::integer,$4::integer) p WHERE (NOT $6 OR p<>$7) AND NOT EXISTS(SELECT 1 FROM rule_ports WHERE node_id=$1 AND listen_port=p AND COALESCE(rule_id,0)<>$2 AND ($5='tcp_udp' OR protocol=$5)) ORDER BY random() LIMIT 1`, in.NodeID, id, portMin, portMax, in.Protocol, portConflict, reservedPort).Scan(&in.ListenPort); e != nil {
-			return 0, errors.New("没有可分配端口")
+	} else {
+		var allowed bool
+		if e := tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM user_nodes WHERE user_id=$1 AND node_id=$2)", in.UserID, in.NodeID).Scan(&allowed); e != nil {
+			return 0, e
+		}
+		if !allowed {
+			return 0, errors.New("用户没有此入口节点的权限")
+		}
+		var denyUDP bool
+		if e := tx.QueryRow(ctx, "SELECT ingress_enabled,deny_udp_ingress_creation FROM nodes WHERE id=$1", in.NodeID).Scan(&allowed, &denyUDP); e != nil {
+			return 0, e
+		}
+		if !allowed {
+			return 0, errors.New("此节点未启用入口功能，只能选择其他入口")
+		}
+		// This is an admission policy: existing UDP rules on this ingress remain usable.
+		// Copies, TCP-to-UDP changes and moves from another ingress need new admission.
+		if denyUDP && in.Protocol == "udp" && !(id != 0 && oldNodeID == in.NodeID && oldProtocol == "udp") {
+			return 0, errors.New("此节点禁止创建新的 UDP 入站规则，请选择其他入口")
+		}
+		if in.EgressGroupID != 0 {
+			if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM user_node_groups ug JOIN node_groups g ON g.id=ug.group_id AND g.enabled JOIN node_group_members m ON m.group_id=g.id AND m.role<>'disabled' JOIN nodes n ON n.id=m.node_id AND n.enabled AND n.tunnel_exit_enabled JOIN node_tunnel_links l ON l.egress_node_id=n.id AND l.ingress_node_id=$2 JOIN user_nodes un ON un.node_id=n.id AND un.user_id=$1 WHERE ug.user_id=$1 AND ug.group_id=$3 AND n.id<>$2 AND ($4='udp' OR n.tunnel_protocol NOT IN ('plain_udp','dtls_udp','random_udp')))`, in.UserID, in.NodeID, in.EgressGroupID, in.Protocol).Scan(&allowed); e != nil {
+				return 0, e
+			}
+			if !allowed {
+				return 0, errors.New("出口节点组无权限、没有可用出口或不支持当前转发类型")
+			}
+		} else if in.EgressNodeID == 0 {
+			if e := tx.QueryRow(ctx, "SELECT allow_direct FROM nodes WHERE id=$1", in.NodeID).Scan(&allowed); e != nil {
+				return 0, e
+			}
+			if !allowed {
+				return 0, errors.New("此入口不允许直转，请选择出口节点")
+			}
+		} else {
+			if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM node_tunnel_links l JOIN nodes n ON n.id=l.egress_node_id AND n.enabled AND n.tunnel_exit_enabled JOIN user_nodes u ON u.node_id=n.id AND u.user_id=$3 WHERE l.ingress_node_id=$1 AND l.egress_node_id=$2)`, in.NodeID, in.EgressNodeID, in.UserID).Scan(&allowed); e != nil {
+				return 0, e
+			}
+			if !allowed {
+				return 0, errors.New("出口节点未与该入口关联、不可用或用户无权使用")
+			}
+		}
+		if in.EgressNodeID != 0 {
+			var mode string
+			if err := tx.QueryRow(ctx, "SELECT tunnel_protocol FROM nodes WHERE id=$1", in.EgressNodeID).Scan(&mode); err != nil {
+				return 0, err
+			}
+			if tunnel.UDP(mode) && in.Protocol != "udp" {
+				return 0, errors.New("raw(udp) 出口只支持 UDP 转发")
+			}
+		}
+		if err := validateTLSRule(ctx, tx, &in, id); err != nil {
+			return 0, err
+		}
+		var portMin, portMax, reservedPort int
+		var exitMode string
+		if err := tx.QueryRow(ctx, "SELECT port_min,port_max,CASE WHEN tunnel_exit_enabled THEN tunnel_listen_port ELSE 0 END,tunnel_protocol FROM nodes WHERE id=$1", in.NodeID).Scan(&portMin, &portMax, &reservedPort, &exitMode); err != nil {
+			return 0, err
+		}
+		portConflict := false
+		for _, network := range tunnel.Networks(exitMode) {
+			if network == in.Protocol {
+				portConflict = true
+			}
+		}
+		if portConflict && reservedPort != 0 && in.ListenPort == reservedPort {
+			return 0, errors.New("监听端口与节点的隧道端口冲突")
+		}
+		if in.ListenPort != 0 && (in.ListenPort < portMin || in.ListenPort > portMax) {
+			return 0, fmt.Errorf("监听端口须在节点允许范围 %d–%d 内", portMin, portMax)
+		}
+		if in.ListenPort == 0 && in.TLSInboundID == 0 {
+			// The rule transaction lock serializes allocation, including import and switch operations.
+			if e := tx.QueryRow(ctx, `SELECT p FROM generate_series($3::integer,$4::integer) p WHERE (NOT $6 OR p<>$7) AND NOT EXISTS(SELECT 1 FROM rule_ports WHERE node_id=$1 AND listen_port=p AND COALESCE(rule_id,0)<>$2 AND ($5='tcp_udp' OR protocol=$5)) ORDER BY random() LIMIT 1`, in.NodeID, id, portMin, portMax, in.Protocol, portConflict, reservedPort).Scan(&in.ListenPort); e != nil {
+				return 0, errors.New("没有可分配端口")
+			}
 		}
 	}
 	targets, _ := json.Marshal(in.Targets)
@@ -316,13 +331,16 @@ func putRule(ctx context.Context, tx pgx.Tx, actor store.User, id int64, in Rule
 	alpn, _ := json.Marshal(in.TLSALPN)
 	origin, _ := json.Marshal(in.OriginTLS)
 	if id == 0 {
-		if e := tx.QueryRow(ctx, `INSERT INTO rules(user_id,node_id,listen_port,target_host,target_port,enabled,egress_node_id,protocol,tls_inbound_id,sni_names,tls_alpn,origin_tls) VALUES($1,$2,$3,$4,$5,$6,NULLIF($7,0),$8,NULLIF($9,0),$10,$11,$12) RETURNING id`, in.UserID, in.NodeID, in.ListenPort, in.TargetHost, in.TargetPort, in.Enabled, in.EgressNodeID, in.Protocol, in.TLSInboundID, sni, alpn, origin).Scan(&id); e != nil {
+		if e := tx.QueryRow(ctx, `INSERT INTO rules(user_id,node_id,ingress_group_id,listen_port,target_host,target_port,enabled,egress_node_id,protocol,tls_inbound_id,sni_names,tls_alpn,origin_tls) VALUES($1,NULLIF($2,0),NULLIF($3,0),$4,$5,$6,$7,NULLIF($8,0),$9,NULLIF($10,0),$11,$12,$13) RETURNING id`, in.UserID, in.NodeID, in.IngressGroupID, in.ListenPort, in.TargetHost, in.TargetPort, in.Enabled, in.EgressNodeID, in.Protocol, in.TLSInboundID, sni, alpn, origin).Scan(&id); e != nil {
 			return 0, e
 		}
 	}
-	_, e := tx.Exec(ctx, `UPDATE rules SET node_id=$2,name=$3,group_id=NULLIF($4,0),listen_port=$5,target_host=$6,target_port=$7,enabled=$8,targets=$9,balance=$10,speed_mbps=$11,ip_limit=$12,connection_limit=$13,proxy_accept=$14,proxy_send=$15,proxy_trusted_cidrs=$16,egress_node_id=NULLIF($17,0),protocol=$18,tls_inbound_id=NULLIF($19,0),sni_names=$20,tls_alpn=$21,origin_tls=$22,egress_group_id=NULLIF($23,0),config_revision=(SELECT value+1 FROM revision WHERE id=1) WHERE id=$1`, id, in.NodeID, in.Name, in.GroupID, in.ListenPort, in.TargetHost, in.TargetPort, in.Enabled, targets, in.Balance, in.SpeedMbps, in.IPLimit, in.ConnectionLimit, in.ProxyAccept, in.ProxySend, trusted, in.EgressNodeID, in.Protocol, in.TLSInboundID, sni, alpn, origin, in.EgressGroupID)
-	if e == nil {
+	_, e := tx.Exec(ctx, `UPDATE rules SET node_id=NULLIF($2,0),ingress_group_id=NULLIF($3,0),name=$4,group_id=NULLIF($5,0),listen_port=$6,target_host=$7,target_port=$8,enabled=$9,targets=$10,balance=$11,speed_mbps=$12,ip_limit=$13,connection_limit=$14,proxy_accept=$15,proxy_send=$16,proxy_trusted_cidrs=$17,egress_node_id=NULLIF($18,0),protocol=$19,tls_inbound_id=NULLIF($20,0),sni_names=$21,tls_alpn=$22,origin_tls=$23,egress_group_id=NULLIF($24,0),config_revision=(SELECT value+1 FROM revision WHERE id=1) WHERE id=$1`, id, in.NodeID, in.IngressGroupID, in.Name, in.GroupID, in.ListenPort, in.TargetHost, in.TargetPort, in.Enabled, targets, in.Balance, in.SpeedMbps, in.IPLimit, in.ConnectionLimit, in.ProxyAccept, in.ProxySend, trusted, in.EgressNodeID, in.Protocol, in.TLSInboundID, sni, alpn, origin, in.EgressGroupID)
+	if e == nil && in.NodeID != 0 {
 		_, e = tx.Exec(ctx, "INSERT INTO rule_usage(node_id,rule_id,user_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", in.NodeID, id, in.UserID)
+	}
+	if e == nil && in.IngressGroupID != 0 {
+		e = ensureIngressGroupTunnelLinks(ctx, tx, in.IngressGroupID)
 	}
 	return id, e
 }
@@ -365,38 +383,66 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
 		s.dbError(w, e)
 		return
 	}
-	rows, e := s.Pool.Query(r.Context(), `SELECT r.id,r.user_id,r.node_id,COALESCE(r.egress_node_id,0) AS egress_node_id,COALESCE(r.egress_group_id,0) AS egress_group_id,COALESCE(eg.name,'') AS egress_group_name,COALESCE(en.name,'') AS egress_node_name,COALESCE(en.tunnel_protocol,'') AS egress_tunnel_protocol,r.protocol,r.listen_host,COALESCE(ti.port,r.listen_port) AS listen_port,COALESCE(r.tls_inbound_id,0) AS tls_inbound_id,r.sni_names,r.tls_alpn,r.origin_tls,r.target_host,r.target_port,r.enabled,r.name,r.group_id,r.targets,r.balance,r.proxy_accept,r.proxy_send,r.proxy_trusted_cidrs,r.traffic_baseline,r.config_revision,u.rule_speed_bps/125000 AS speed_mbps,u.rule_ip_limit AS ip_limit,u.rule_connection_limit AS connection_limit,u.username,n.name AS node_name,n.public_address,n.last_seen,n.sync_error,n.applied_revision,
+	rows, e := s.Pool.Query(r.Context(), `SELECT r.id,r.user_id,COALESCE(r.node_id,0) AS node_id,COALESCE(r.ingress_group_id,0) AS ingress_group_id,COALESCE(ig.name,'') AS ingress_group_name,COALESCE(r.egress_node_id,0) AS egress_node_id,COALESCE(r.egress_group_id,0) AS egress_group_id,COALESCE(eg.name,'') AS egress_group_name,COALESCE(en.name,'') AS egress_node_name,COALESCE(en.tunnel_protocol,'') AS egress_tunnel_protocol,r.protocol,COALESCE(n.listen_host,r.listen_host) AS listen_host,CASE WHEN r.ingress_group_id IS NOT NULL AND r.listen_port=0 THEN COALESCE(ig.ingress_tls_port,0) ELSE COALESCE(ti.port,r.listen_port) END AS listen_port,COALESCE(r.tls_inbound_id,0) AS tls_inbound_id,r.sni_names,r.tls_alpn,r.origin_tls,r.target_host,r.target_port,r.enabled,r.name,r.group_id,r.targets,r.balance,r.proxy_accept,r.proxy_send,r.proxy_trusted_cidrs,r.traffic_baseline,r.config_revision,u.rule_speed_bps/125000 AS speed_mbps,u.rule_ip_limit AS ip_limit,u.rule_connection_limit AS connection_limit,u.username,
+ CASE WHEN r.ingress_group_id IS NOT NULL THEN COALESCE(ig.name,'') ELSE COALESCE(n.name,'') END AS node_name,
+ CASE WHEN r.ingress_group_id IS NOT NULL THEN COALESCE(NULLIF(ig.public_address,''), COALESCE((SELECT string_agg(COALESCE(NULLIF(mn.public_address,''),mn.name), ', ' ORDER BY mn.id) FROM node_group_members mm JOIN nodes mn ON mn.id=mm.node_id WHERE mm.group_id=r.ingress_group_id AND mm.role<>'disabled' AND mn.enabled AND mn.ingress_enabled),'')) ELSE COALESCE(n.public_address,'') END AS public_address,
+ n.last_seen,COALESCE(n.sync_error,'') AS sync_error,COALESCE(n.applied_revision,0) AS applied_revision,
  COALESCE(g.name,'') AS group_name,GREATEST(COALESCE((SELECT sum(t.traffic) FROM all_rule_usage t WHERE t.rule_id=r.id),0)::bigint-r.traffic_baseline,0) AS traffic_bytes,
- CASE WHEN NOT r.enabled THEN 'disabled' WHEN NOT u.account_enabled THEN 'user_disabled' WHEN u.plan_id IS NULL THEN 'no_plan' WHEN NOT u.plan_enabled THEN 'plan_disabled' WHEN u.expires_at<=now() THEN 'expired' WHEN NOT n.ingress_enabled OR NOT EXISTS(SELECT 1 FROM user_nodes un WHERE un.user_id=r.user_id AND un.node_id=r.node_id) OR (r.egress_node_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM user_nodes un WHERE un.user_id=r.user_id AND un.node_id=r.egress_node_id)) THEN 'unauthorized'
+ CASE WHEN NOT r.enabled THEN 'disabled' WHEN NOT u.account_enabled THEN 'user_disabled' WHEN u.plan_id IS NULL THEN 'no_plan' WHEN NOT u.plan_enabled THEN 'plan_disabled' WHEN u.expires_at<=now() THEN 'expired'
+ WHEN r.ingress_group_id IS NOT NULL AND (NOT COALESCE(ig.enabled,false) OR NOT EXISTS(SELECT 1 FROM user_node_groups ug WHERE ug.user_id=r.user_id AND ug.group_id=r.ingress_group_id) OR igc.usable_count=0 OR (r.egress_node_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM user_nodes un WHERE un.user_id=r.user_id AND un.node_id=r.egress_node_id))) THEN 'unauthorized'
+ WHEN r.node_id IS NOT NULL AND (NOT n.ingress_enabled OR NOT EXISTS(SELECT 1 FROM user_nodes un WHERE un.user_id=r.user_id AND un.node_id=r.node_id) OR (r.egress_node_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM user_nodes un WHERE un.user_id=r.user_id AND un.node_id=r.egress_node_id))) THEN 'unauthorized'
  WHEN r.egress_group_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM rule_outbound_routes o WHERE o.rule_id=r.id) THEN 'unauthorized'
- WHEN r.egress_group_id IS NOT NULL AND n.protocol_version<24 THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND r.egress_group_id IS NOT NULL AND n.protocol_version<24 THEN 'upgrade_required'
  WHEN r.egress_group_id IS NOT NULL AND gc.compatible=0 THEN 'upgrade_required'
  WHEN r.egress_group_id IS NOT NULL AND gc.usable=0 AND gc.online_compatible>0 THEN 'bandwidth_required'
- WHEN n.protocol_version<25 AND r.egress_group_id IS NULL AND n.ingress_rate+COALESCE(en.egress_rate,0)<>10000 THEN 'upgrade_required'
- WHEN u.quota_bytes>=0 AND (r.egress_group_id IS NULL AND n.ingress_rate+COALESCE(en.egress_rate,0)>0 OR r.egress_group_id IS NOT NULL AND gc.free_usable=0) AND (u.quota_bytes<=u.traffic_base_bytes+COALESCE((SELECT sum(charged_bytes) FROM current_grants WHERE user_id=u.id),0) OR u.quota_bytes<u.traffic_base_bytes+COALESCE((SELECT sum(issued-released+unlimited_spent) FROM current_grants WHERE user_id=u.id),0)) THEN 'quota_exhausted'
+ WHEN r.node_id IS NOT NULL AND n.protocol_version<25 AND r.egress_group_id IS NULL AND n.ingress_rate+COALESCE(en.egress_rate,0)<>10000 THEN 'upgrade_required'
+ WHEN u.quota_bytes>=0 AND (r.egress_group_id IS NULL AND COALESCE(n.ingress_rate,igc.min_ingress_rate,0)+COALESCE(en.egress_rate,0)>0 OR r.egress_group_id IS NOT NULL AND gc.free_usable=0) AND (u.quota_bytes<=u.traffic_base_bytes+COALESCE((SELECT sum(charged_bytes) FROM current_grants WHERE user_id=u.id),0) OR u.quota_bytes<u.traffic_base_bytes+COALESCE((SELECT sum(issued-released+unlimited_spent) FROM current_grants WHERE user_id=u.id),0)) THEN 'quota_exhausted'
  WHEN r.egress_group_id IS NOT NULL AND gc.online_usable=0 THEN 'offline'
-	 WHEN n.last_seen IS NULL OR n.last_seen<now()-interval '12 seconds' OR (en.id IS NOT NULL AND (en.last_seen IS NULL OR en.last_seen<now()-interval '12 seconds')) THEN 'offline'
-	 WHEN $3 AND (n.protocol_version<14 OR (en.id IS NOT NULL AND en.protocol_version<14)) THEN 'upgrade_required'
- WHEN (r.tls_inbound_id IS NOT NULL AND n.protocol_version<21) OR (r.origin_tls->>'enabled'='true' AND n.protocol_version<20) THEN 'upgrade_required'
- WHEN r.tls_inbound_id IS NULL AND n.tls_inbound_only AND r.protocol='tcp' THEN 'tls_required'
+ WHEN r.ingress_group_id IS NOT NULL AND (igc.online_count=0 OR (en.id IS NOT NULL AND (en.last_seen IS NULL OR en.last_seen<now()-interval '12 seconds'))) THEN 'offline'
+ WHEN r.node_id IS NOT NULL AND (n.last_seen IS NULL OR n.last_seen<now()-interval '12 seconds' OR (en.id IS NOT NULL AND (en.last_seen IS NULL OR en.last_seen<now()-interval '12 seconds'))) THEN 'offline'
+ WHEN $3 AND ((r.node_id IS NOT NULL AND n.protocol_version<14) OR (r.ingress_group_id IS NOT NULL AND igc.min_proto<14) OR (en.id IS NOT NULL AND en.protocol_version<14)) THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND ((r.tls_inbound_id IS NOT NULL AND n.protocol_version<21) OR (r.origin_tls->>'enabled'='true' AND n.protocol_version<20)) THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND r.tls_inbound_id IS NULL AND n.tls_inbound_only AND r.protocol='tcp' THEN 'tls_required'
+ WHEN r.ingress_group_id IS NOT NULL AND r.listen_port=0 AND ig.ingress_tls_port=0 AND r.protocol='tcp' THEN 'tls_required'
  WHEN r.tls_inbound_id IS NOT NULL AND ti.config->>'enabled'<>'true' THEN 'inbound_disabled'
  WHEN (r.proxy_accept<>'off' OR ti.config->>'proxy_accept'='auto') AND $4 THEN 'proxy_untrusted'
- WHEN en.tunnel_protocol='tls_tcp' AND en.tls_config->>'padding_enabled'='true' AND (n.protocol_version<23 OR en.protocol_version<23) THEN 'upgrade_required'
- WHEN (en.tunnel_protocol IN ('random_tcp','random_h2','random_udp','dtls_udp') OR en.tunnel_protocol='tls_tcp' AND en.tls_config->>'padding_enabled'='true' AND en.mux_config->>'enabled'='true') AND (n.protocol_version<$5 OR en.protocol_version<$5) THEN 'upgrade_required'
- WHEN en.mux_config->>'enabled'='true' AND en.tunnel_protocol IN ('plain_tcp','tls_tcp','random_tcp','plain_udp','dtls_udp','random_udp') AND (n.protocol_version<34 OR en.protocol_version<34) THEN 'upgrade_required'
- WHEN en.brutal_enabled AND en.tunnel_protocol IN ('tls_h3','plain_udp','dtls_udp','random_udp') AND (n.protocol_version<32 OR en.protocol_version<32) THEN 'upgrade_required'
- WHEN en.brutal_enabled AND en.tunnel_protocol IN ('tls_h3','plain_udp','dtls_udp','random_udp') AND (n.bandwidth_up_mbps=0 OR n.bandwidth_down_mbps=0 OR en.bandwidth_up_mbps=0 OR en.bandwidth_down_mbps=0) THEN 'bandwidth_required'
- WHEN en.tunnel_protocol='tls_h3' AND en.tls_config->'quic_padding'->>'enabled'='true' AND (n.protocol_version<29 OR en.protocol_version<29) THEN 'upgrade_required'
- WHEN en.tunnel_protocol='tls_h3' AND (n.protocol_version<28 OR en.protocol_version<28) THEN 'upgrade_required'
- WHEN en.tunnel_protocol='random_udp' AND (n.protocol_version<27 OR en.protocol_version<27) THEN 'upgrade_required'
- WHEN en.tunnel_protocol IN ('random_tcp','random_h2') AND (n.protocol_version<26 OR en.protocol_version<26) THEN 'upgrade_required'
- WHEN en.tunnel_protocol IN ('plain_udp','dtls_udp','random_udp') AND (n.protocol_version<17 OR en.protocol_version<17) THEN 'upgrade_required'
- WHEN r.protocol<>'tcp' AND (n.protocol_version<16 OR (en.id IS NOT NULL AND en.protocol_version<16)) THEN 'upgrade_required'
- WHEN r.proxy_accept='auto' AND n.protocol_version<10 THEN 'upgrade_required'
-	 WHEN en.tunnel_protocol='tls_h2' AND (n.protocol_version<11 OR en.protocol_version<11) THEN 'upgrade_required'
- WHEN en.tunnel_protocol IN ('tls_tcp','plain_h2') AND (n.protocol_version<13 OR en.protocol_version<13) THEN 'upgrade_required'
-	 WHEN n.sync_error<>'' OR COALESCE(en.sync_error,'')<>'' THEN 'failed' WHEN n.applied_revision<r.config_revision OR (en.id IS NOT NULL AND en.applied_revision<r.config_revision) THEN 'pending' ELSE 'active' END AS status
-	 FROM rules r JOIN user_entitlements u ON u.id=r.user_id JOIN nodes n ON n.id=r.node_id LEFT JOIN nodes en ON en.id=r.egress_node_id LEFT JOIN node_groups eg ON eg.id=r.egress_group_id LEFT JOIN node_tls_inbounds ti ON ti.id=r.tls_inbound_id LEFT JOIN rule_groups g ON g.id=r.group_id
+ WHEN r.node_id IS NOT NULL AND en.tunnel_protocol='tls_tcp' AND en.tls_config->>'padding_enabled'='true' AND (n.protocol_version<23 OR en.protocol_version<23) THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND (en.tunnel_protocol IN ('random_tcp','random_h2','random_udp','dtls_udp') OR en.tunnel_protocol='tls_tcp' AND en.tls_config->>'padding_enabled'='true' AND en.mux_config->>'enabled'='true') AND (n.protocol_version<$5 OR en.protocol_version<$5) THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND en.mux_config->>'enabled'='true' AND en.tunnel_protocol IN ('plain_tcp','tls_tcp','random_tcp','plain_udp','dtls_udp','random_udp') AND (n.protocol_version<34 OR en.protocol_version<34) THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND en.brutal_enabled AND en.tunnel_protocol IN ('tls_h3','plain_udp','dtls_udp','random_udp') AND (n.protocol_version<32 OR en.protocol_version<32) THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND en.brutal_enabled AND en.tunnel_protocol IN ('tls_h3','plain_udp','dtls_udp','random_udp') AND (n.bandwidth_up_mbps=0 OR n.bandwidth_down_mbps=0 OR en.bandwidth_up_mbps=0 OR en.bandwidth_down_mbps=0) THEN 'bandwidth_required'
+ WHEN r.node_id IS NOT NULL AND en.tunnel_protocol='tls_h3' AND en.tls_config->'quic_padding'->>'enabled'='true' AND (n.protocol_version<29 OR en.protocol_version<29) THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND en.tunnel_protocol='tls_h3' AND (n.protocol_version<28 OR en.protocol_version<28) THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND en.tunnel_protocol='random_udp' AND (n.protocol_version<27 OR en.protocol_version<27) THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND en.tunnel_protocol IN ('random_tcp','random_h2') AND (n.protocol_version<26 OR en.protocol_version<26) THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND en.tunnel_protocol IN ('plain_udp','dtls_udp','random_udp') AND (n.protocol_version<17 OR en.protocol_version<17) THEN 'upgrade_required'
+ WHEN r.protocol<>'tcp' AND ((r.node_id IS NOT NULL AND n.protocol_version<16) OR (en.id IS NOT NULL AND en.protocol_version<16)) THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND r.proxy_accept='auto' AND n.protocol_version<10 THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND en.tunnel_protocol='tls_h2' AND (n.protocol_version<11 OR en.protocol_version<11) THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND en.tunnel_protocol IN ('tls_tcp','plain_h2') AND (n.protocol_version<13 OR en.protocol_version<13) THEN 'upgrade_required'
+ WHEN COALESCE(n.sync_error,'')<>'' OR COALESCE(en.sync_error,'')<>'' OR (r.ingress_group_id IS NOT NULL AND igc.has_sync_error) THEN 'failed'
+ WHEN (r.node_id IS NOT NULL AND n.applied_revision<r.config_revision) OR (r.ingress_group_id IS NOT NULL AND igc.pending) OR (en.id IS NOT NULL AND en.applied_revision<r.config_revision) THEN 'pending'
+ ELSE 'active' END AS status
+ FROM rules r
+ JOIN user_entitlements u ON u.id=r.user_id
+ LEFT JOIN nodes n ON n.id=r.node_id
+ LEFT JOIN node_groups ig ON ig.id=r.ingress_group_id
+ LEFT JOIN nodes en ON en.id=r.egress_node_id
+ LEFT JOIN node_groups eg ON eg.id=r.egress_group_id
+ LEFT JOIN node_tls_inbounds ti ON ti.id=r.tls_inbound_id
+ LEFT JOIN rule_groups g ON g.id=r.group_id
+ LEFT JOIN LATERAL (
+  SELECT count(*) AS usable_count,
+   count(*) FILTER(WHERE mn.last_seen>now()-interval '12 seconds') AS online_count,
+   COALESCE(MIN(mn.protocol_version),0) AS min_proto,
+   COALESCE(MIN(mn.ingress_rate),0) AS min_ingress_rate,
+   COALESCE(BOOL_OR(mn.sync_error<>''),false) AS has_sync_error,
+   COALESCE(BOOL_OR(mn.applied_revision<r.config_revision),false) AS pending
+  FROM node_group_members mm
+  JOIN user_nodes mun ON mun.user_id=r.user_id AND mun.node_id=mm.node_id
+  JOIN nodes mn ON mn.id=mm.node_id AND mn.enabled AND mn.ingress_enabled
+  WHERE r.ingress_group_id IS NOT NULL AND mm.group_id=r.ingress_group_id AND mm.role<>'disabled'
+ ) igc ON true
  LEFT JOIN LATERAL (
   SELECT count(*) FILTER(WHERE c.compatible) AS compatible,
    count(*) FILTER(WHERE c.compatible AND c.last_seen>now()-interval '12 seconds') AS online_compatible,
@@ -404,15 +450,15 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
    count(*) FILTER(WHERE c.compatible AND c.bandwidth_ok AND c.last_seen>now()-interval '12 seconds') AS online_usable,
    count(*) FILTER(WHERE c.compatible AND c.bandwidth_ok AND c.rate=0) AS free_usable
   FROM (
-   SELECT x.last_seen,n.ingress_rate+x.egress_rate AS rate,
-    (n.protocol_version>=24 AND x.protocol_version>=24
-     AND (n.protocol_version>=25 OR n.ingress_rate+x.egress_rate=10000)
-     AND (x.tunnel_protocol<>'tls_h3' OR n.protocol_version>=28 AND x.protocol_version>=28)
-     AND (x.tunnel_protocol<>'tls_h3' OR x.tls_config->'quic_padding'->>'enabled' IS DISTINCT FROM 'true' OR n.protocol_version>=29 AND x.protocol_version>=29)
-     AND (x.tunnel_protocol NOT IN ('random_tcp','random_h2','random_udp','dtls_udp') AND NOT (x.tunnel_protocol='tls_tcp' AND COALESCE(x.tls_config->>'padding_enabled','false')='true' AND COALESCE(x.mux_config->>'enabled','false')='true') OR n.protocol_version>=$5 AND x.protocol_version>=$5)
-     AND (x.mux_config->>'enabled' IS DISTINCT FROM 'true' OR x.tunnel_protocol NOT IN ('plain_tcp','tls_tcp','random_tcp','plain_udp','dtls_udp','random_udp') OR n.protocol_version>=34 AND x.protocol_version>=34)
-     AND (NOT x.brutal_enabled OR x.tunnel_protocol NOT IN ('tls_h3','plain_udp','dtls_udp','random_udp') OR n.protocol_version>=32 AND x.protocol_version>=32)) AS compatible,
-    (NOT x.brutal_enabled OR x.tunnel_protocol NOT IN ('tls_h3','plain_udp','dtls_udp','random_udp') OR n.bandwidth_up_mbps>0 AND n.bandwidth_down_mbps>0 AND x.bandwidth_up_mbps>0 AND x.bandwidth_down_mbps>0) AS bandwidth_ok
+   SELECT x.last_seen,COALESCE(n.ingress_rate,igc.min_ingress_rate,0)+x.egress_rate AS rate,
+    (COALESCE(n.protocol_version,igc.min_proto,0)>=24 AND x.protocol_version>=24
+     AND (COALESCE(n.protocol_version,igc.min_proto,0)>=25 OR COALESCE(n.ingress_rate,igc.min_ingress_rate,0)+x.egress_rate=10000)
+     AND (x.tunnel_protocol<>'tls_h3' OR COALESCE(n.protocol_version,igc.min_proto,0)>=28 AND x.protocol_version>=28)
+     AND (x.tunnel_protocol<>'tls_h3' OR x.tls_config->'quic_padding'->>'enabled' IS DISTINCT FROM 'true' OR COALESCE(n.protocol_version,igc.min_proto,0)>=29 AND x.protocol_version>=29)
+     AND (x.tunnel_protocol NOT IN ('random_tcp','random_h2','random_udp','dtls_udp') AND NOT (x.tunnel_protocol='tls_tcp' AND COALESCE(x.tls_config->>'padding_enabled','false')='true' AND COALESCE(x.mux_config->>'enabled','false')='true') OR COALESCE(n.protocol_version,igc.min_proto,0)>=$5 AND x.protocol_version>=$5)
+     AND (x.mux_config->>'enabled' IS DISTINCT FROM 'true' OR x.tunnel_protocol NOT IN ('plain_tcp','tls_tcp','random_tcp','plain_udp','dtls_udp','random_udp') OR COALESCE(n.protocol_version,igc.min_proto,0)>=34 AND x.protocol_version>=34)
+     AND (NOT x.brutal_enabled OR x.tunnel_protocol NOT IN ('tls_h3','plain_udp','dtls_udp','random_udp') OR COALESCE(n.protocol_version,igc.min_proto,0)>=32 AND x.protocol_version>=32)) AS compatible,
+    (NOT x.brutal_enabled OR x.tunnel_protocol NOT IN ('tls_h3','plain_udp','dtls_udp','random_udp') OR COALESCE(n.bandwidth_up_mbps,1)>0 AND COALESCE(n.bandwidth_down_mbps,1)>0 AND x.bandwidth_up_mbps>0 AND x.bandwidth_down_mbps>0) AS bandwidth_ok
    FROM rule_outbound_routes o JOIN nodes x ON x.id=o.egress_node_id WHERE r.egress_group_id IS NOT NULL AND o.rule_id=r.id
   ) c
  ) gc ON true
@@ -550,7 +596,7 @@ func (s *Server) applyBatch(w http.ResponseWriter, r *http.Request, in BatchInpu
 func loadRule(ctx context.Context, tx pgx.Tx, id int64) (RuleInput, error) {
 	var v RuleInput
 	var targets, trusted, sni, alpn, origin []byte
-	e := tx.QueryRow(ctx, `SELECT user_id,node_id,COALESCE(egress_node_id,0),COALESCE(egress_group_id,0),name,COALESCE(group_id,0),listen_port,targets,balance,speed_mbps,ip_limit,connection_limit,proxy_accept,proxy_send,proxy_trusted_cidrs,enabled,protocol,COALESCE(tls_inbound_id,0),sni_names,tls_alpn,origin_tls FROM rules WHERE id=$1`, id).Scan(&v.UserID, &v.NodeID, &v.EgressNodeID, &v.EgressGroupID, &v.Name, &v.GroupID, &v.ListenPort, &targets, &v.Balance, &v.SpeedMbps, &v.IPLimit, &v.ConnectionLimit, &v.ProxyAccept, &v.ProxySend, &trusted, &v.Enabled, &v.Protocol, &v.TLSInboundID, &sni, &alpn, &origin)
+	e := tx.QueryRow(ctx, `SELECT user_id,COALESCE(node_id,0),COALESCE(ingress_group_id,0),COALESCE(egress_node_id,0),COALESCE(egress_group_id,0),name,COALESCE(group_id,0),listen_port,targets,balance,speed_mbps,ip_limit,connection_limit,proxy_accept,proxy_send,proxy_trusted_cidrs,enabled,protocol,COALESCE(tls_inbound_id,0),sni_names,tls_alpn,origin_tls FROM rules WHERE id=$1`, id).Scan(&v.UserID, &v.NodeID, &v.IngressGroupID, &v.EgressNodeID, &v.EgressGroupID, &v.Name, &v.GroupID, &v.ListenPort, &targets, &v.Balance, &v.SpeedMbps, &v.IPLimit, &v.ConnectionLimit, &v.ProxyAccept, &v.ProxySend, &trusted, &v.Enabled, &v.Protocol, &v.TLSInboundID, &sni, &alpn, &origin)
 	if e == nil {
 		e = json.Unmarshal(targets, &v.Targets)
 	}

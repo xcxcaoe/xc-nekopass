@@ -329,7 +329,22 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 	rows, e = tx.Query(ctx, `SELECT r.id,r.user_id,nn.listen_host,r.listen_port,r.target_host,r.target_port,r.enabled,r.targets,r.balance,
  COALESCE(LEAST(NULLIF(r.speed_mbps*125000,0),NULLIF(u.rule_speed_bps,0)),0),
  COALESCE(LEAST(NULLIF(r.ip_limit,0),NULLIF(u.rule_ip_limit,0)),0),
-	 COALESCE(LEAST(NULLIF(r.connection_limit,0),NULLIF(u.rule_connection_limit,0)),0),r.proxy_accept,r.proxy_send,r.proxy_trusted_cidrs,COALESCE(r.egress_node_id,0),COALESCE(en.tunnel_public_host,''),COALESCE(en.tunnel_listen_port,0),COALESCE(l.token,''),COALESCE(en.tunnel_protocol,''),u.quota_epoch,r.protocol,COALESCE(r.tls_inbound_id,0),r.sni_names,r.tls_alpn,r.origin_tls,COALESCE(r.egress_group_id,0) FROM rules r JOIN nodes nn ON nn.id=r.node_id JOIN user_entitlements u ON u.id=r.user_id JOIN user_nodes n ON n.user_id=r.user_id AND n.node_id=r.node_id LEFT JOIN nodes en ON en.id=r.egress_node_id AND en.enabled AND en.tunnel_exit_enabled LEFT JOIN node_tunnel_links l ON l.ingress_node_id=r.node_id AND l.egress_node_id=r.egress_node_id WHERE r.node_id=$1 AND nn.ingress_enabled ORDER BY r.id`, nodeID)
+	 COALESCE(LEAST(NULLIF(r.connection_limit,0),NULLIF(u.rule_connection_limit,0)),0),r.proxy_accept,r.proxy_send,r.proxy_trusted_cidrs,COALESCE(r.egress_node_id,0),COALESCE(en.tunnel_public_host,''),COALESCE(en.tunnel_listen_port,0),COALESCE(l.token,''),COALESCE(en.tunnel_protocol,''),u.quota_epoch,r.protocol,
+	 CASE WHEN r.ingress_group_id IS NOT NULL AND r.tls_inbound_id IS NULL AND r.listen_port=0 THEN COALESCE(gti.id,0) ELSE COALESCE(r.tls_inbound_id,0) END,
+	 r.sni_names,r.tls_alpn,r.origin_tls,COALESCE(r.egress_group_id,0)
+	 FROM rules r
+	 JOIN nodes nn ON nn.id=$1
+	 JOIN user_entitlements u ON u.id=r.user_id
+	 JOIN user_nodes n ON n.user_id=r.user_id AND n.node_id=$1
+	 LEFT JOIN node_groups ig ON ig.id=r.ingress_group_id AND ig.enabled
+	 LEFT JOIN node_tls_inbounds gti ON gti.node_id=$1 AND ig.ingress_tls_port>0 AND gti.port=ig.ingress_tls_port
+	 LEFT JOIN nodes en ON en.id=r.egress_node_id AND en.enabled AND en.tunnel_exit_enabled
+	 LEFT JOIN node_tunnel_links l ON l.ingress_node_id=$1 AND l.egress_node_id=r.egress_node_id
+	 WHERE nn.ingress_enabled AND (
+	  r.node_id=$1
+	  OR (r.ingress_group_id IS NOT NULL AND ig.id IS NOT NULL AND EXISTS(SELECT 1 FROM node_group_members im WHERE im.group_id=r.ingress_group_id AND im.node_id=$1 AND im.role<>'disabled') AND EXISTS(SELECT 1 FROM user_node_groups ug WHERE ug.user_id=r.user_id AND ug.group_id=r.ingress_group_id))
+	 )
+	 ORDER BY r.id`, nodeID)
 	if e != nil {
 		return nil, e
 	}
@@ -361,6 +376,9 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 		}
 		v.OriginTls = &pb.OriginTLSConfig{Enabled: originConfig.Enabled, ServerName: originConfig.ServerName, RootCa: originConfig.RootCA, Alpn: originConfig.ALPN}
 		if v.TlsInboundId != 0 && r.ProtocolVersion < 21 || originConfig.Enabled && r.ProtocolVersion < 20 {
+			v.Enabled = false
+		}
+		if v.ListenPort == 0 && v.TlsInboundId == 0 {
 			v.Enabled = false
 		}
 		v.ProxyTrustedCidrs = settings.ProxyTrustedCIDRs
@@ -404,7 +422,24 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 		if e != nil {
 			return nil, e
 		}
-		rows, e = tx.Query(ctx, `SELECT r.id,r.node_id,r.targets,r.user_id,u.quota_epoch,COALESCE(extract(epoch FROM LEAST(u.expires_at,CASE WHEN u.subscription_managed THEN u.next_reset_at ELSE NULL END))::bigint,0),r.protocol FROM rules r JOIN user_entitlements u ON u.id=r.user_id JOIN user_nodes ingress ON ingress.user_id=r.user_id AND ingress.node_id=r.node_id JOIN rule_outbound_routes outbound ON outbound.rule_id=r.id WHERE outbound.egress_node_id=$1 AND EXISTS(SELECT 1 FROM nodes source WHERE source.id=r.node_id AND source.ingress_enabled) AND r.enabled AND u.enabled AND (u.expires_at IS NULL OR u.expires_at>now()) ORDER BY r.id`, nodeID)
+		rows, e = tx.Query(ctx, `
+			SELECT r.id,src.node_id,r.targets,r.user_id,u.quota_epoch,COALESCE(extract(epoch FROM LEAST(u.expires_at,CASE WHEN u.subscription_managed THEN u.next_reset_at ELSE NULL END))::bigint,0),r.protocol
+			FROM rules r
+			JOIN user_entitlements u ON u.id=r.user_id
+			JOIN rule_outbound_routes outbound ON outbound.rule_id=r.id AND outbound.egress_node_id=$1
+			JOIN LATERAL (
+				SELECT r.node_id AS node_id WHERE r.node_id IS NOT NULL
+				UNION
+				SELECT im.node_id FROM node_group_members im
+				JOIN node_groups ig ON ig.id=im.group_id AND ig.enabled
+				JOIN user_node_groups ug ON ug.group_id=ig.id AND ug.user_id=r.user_id
+				WHERE r.ingress_group_id IS NOT NULL AND im.group_id=r.ingress_group_id AND im.role<>'disabled'
+			) src ON true
+			JOIN nodes source ON source.id=src.node_id AND source.enabled AND source.ingress_enabled
+			JOIN user_nodes ingress ON ingress.user_id=r.user_id AND ingress.node_id=src.node_id
+			JOIN node_tunnel_links l ON l.ingress_node_id=src.node_id AND l.egress_node_id=$1
+			WHERE r.enabled AND u.enabled AND (u.expires_at IS NULL OR u.expires_at>now())
+			ORDER BY r.id, src.node_id`, nodeID)
 		if e != nil {
 			return nil, e
 		}
@@ -439,7 +474,7 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 		}
 	}
 	originalRuleCount := len(out.Rules)
-	groupDrafts, groupErr := appendGroupDrafts(ctx, tx, out)
+	groupDrafts, groupErr := appendGroupDrafts(ctx, tx, nodeID, out)
 	if groupErr != nil {
 		return nil, groupErr
 	}
