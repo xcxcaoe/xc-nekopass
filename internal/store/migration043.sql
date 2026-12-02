@@ -1,9 +1,9 @@
-ALTER TABLE node_groups ADD COLUMN public_address text NOT NULL DEFAULT '';
-ALTER TABLE node_groups ADD COLUMN ingress_tls_port integer NOT NULL DEFAULT 0 CHECK(ingress_tls_port = 0 OR ingress_tls_port BETWEEN 1 AND 65535);
-ALTER TABLE node_groups ADD COLUMN dns_config jsonb NOT NULL DEFAULT '{}'::jsonb;
-ALTER TABLE node_groups ADD COLUMN dns_status jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE node_groups ADD COLUMN IF NOT EXISTS public_address text NOT NULL DEFAULT '';
+ALTER TABLE node_groups ADD COLUMN IF NOT EXISTS ingress_tls_port integer NOT NULL DEFAULT 0 CHECK(ingress_tls_port = 0 OR ingress_tls_port BETWEEN 1 AND 65535);
+ALTER TABLE node_groups ADD COLUMN IF NOT EXISTS dns_config jsonb NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE node_groups ADD COLUMN IF NOT EXISTS dns_status jsonb NOT NULL DEFAULT '{}'::jsonb;
 
-CREATE TABLE node_group_install_tickets (
+CREATE TABLE IF NOT EXISTS node_group_install_tickets (
  token_hash text PRIMARY KEY,
  group_id bigint NOT NULL REFERENCES node_groups(id) ON DELETE CASCADE,
  expires_at timestamptz NOT NULL,
@@ -12,14 +12,15 @@ CREATE TABLE node_group_install_tickets (
  config jsonb NOT NULL DEFAULT '{}'::jsonb,
  created_at timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX node_group_install_tickets_group ON node_group_install_tickets(group_id);
+CREATE INDEX IF NOT EXISTS node_group_install_tickets_group ON node_group_install_tickets(group_id);
 
 ALTER TABLE rules ALTER COLUMN node_id DROP NOT NULL;
-ALTER TABLE rules ADD COLUMN ingress_group_id bigint REFERENCES node_groups(id);
+ALTER TABLE rules ADD COLUMN IF NOT EXISTS ingress_group_id bigint REFERENCES node_groups(id);
+ALTER TABLE rules DROP CONSTRAINT IF EXISTS rules_ingress_target_check;
 ALTER TABLE rules ADD CONSTRAINT rules_ingress_target_check CHECK(num_nonnulls(node_id, ingress_group_id) = 1);
-CREATE INDEX rules_ingress_group ON rules(ingress_group_id) WHERE ingress_group_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS rules_ingress_group ON rules(ingress_group_id) WHERE ingress_group_id IS NOT NULL;
 
-ALTER TABLE rules DROP CONSTRAINT rules_listen_port_check;
+ALTER TABLE rules DROP CONSTRAINT IF EXISTS rules_listen_port_check;
 ALTER TABLE rules ADD CONSTRAINT rules_listen_port_check CHECK(
  (tls_inbound_id IS NULL AND listen_port BETWEEN 1024 AND 65535)
  OR (tls_inbound_id IS NOT NULL AND listen_port = 0 AND protocol = 'tcp' AND jsonb_array_length(sni_names) BETWEEN 1 AND 32)
@@ -43,7 +44,7 @@ BEGIN
  RETURN NEW;
 END $$;
 
-DROP TRIGGER reserve_rule_ports ON rules;
+DROP TRIGGER IF EXISTS reserve_rule_ports ON rules;
 CREATE TRIGGER reserve_rule_ports AFTER INSERT OR UPDATE OF node_id, ingress_group_id, listen_port, protocol, tls_inbound_id ON rules
 FOR EACH ROW EXECUTE FUNCTION reserve_rule_ports();
 
@@ -74,6 +75,7 @@ BEGIN
  RETURN NULL;
 END $$;
 
+DROP TRIGGER IF EXISTS sync_group_member_rule_ports ON node_group_members;
 CREATE TRIGGER sync_group_member_rule_ports AFTER INSERT OR UPDATE OR DELETE ON node_group_members
 FOR EACH ROW EXECUTE FUNCTION sync_group_member_rule_ports();
 
@@ -116,4 +118,4 @@ CREATE OR REPLACE VIEW rule_outbound_routes AS
  AND (r.protocol = 'udp' OR n.tunnel_protocol NOT IN ('plain_udp', 'dtls_udp'));
 
 UPDATE revision SET value = value + 1;
-INSERT INTO schema_version VALUES(43);
+INSERT INTO schema_version VALUES(43) ON CONFLICT DO NOTHING;

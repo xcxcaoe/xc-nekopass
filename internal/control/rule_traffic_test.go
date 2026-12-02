@@ -104,7 +104,7 @@ func TestRuleTrafficUpgradeAndDiskReclamation(t *testing.T) {
 	exec(`DROP VIEW rule_traffic_chart;
  DROP TABLE rule_traffic_retirement,rule_traffic_minute;
  ALTER TABLE rule_events_legacy RENAME TO rule_events;
- DELETE FROM schema_version WHERE version=42;
+ DELETE FROM schema_version WHERE version>=42;
  CREATE TABLE usage_events(id bigserial PRIMARY KEY,node_id bigint NOT NULL,user_id bigint NOT NULL,traffic_bytes bigint NOT NULL,created_at timestamptz NOT NULL DEFAULT now());
  INSERT INTO usage_events(node_id,user_id,traffic_bytes) VALUES(1,1,50);
  INSERT INTO rule_events(node_id,rule_id,user_id,traffic_bytes,created_at) VALUES(1,1,1,40,now()-interval '1 hour');
