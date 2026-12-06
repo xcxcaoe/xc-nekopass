@@ -138,7 +138,7 @@ func TestGroupInstallAndMultiIngressMultiEgressBroadcast(t *testing.T) {
 			t.Fatal(err)
 		}
 		v4 := fmt.Sprintf("198.51.100.%d", 20+i)
-		v6 := fmt.Sprintf("2001:db8::%d", 20+i)
+		v6 := fmt.Sprintf("2602:f3f2::%d", 20+i)
 		msg, err := stream.exchange(ctx, f.p, nid, &pb.AgentMessage{
 			ProtocolVersion: 34,
 			InstanceId:      instanceID,
@@ -150,6 +150,10 @@ func TestGroupInstallAndMultiIngressMultiEgressBroadcast(t *testing.T) {
 		}
 		if !msg.Node.ReportPublicIp {
 			t.Fatalf("expected ReportPublicIp=true without Telegram for ingress %d", nid)
+		}
+		var savedV4, savedV6 string
+		if err := f.p.QueryRow(ctx, "SELECT ipv4,ipv6 FROM node_ip_state WHERE node_id=$1", nid).Scan(&savedV4, &savedV6); err != nil || savedV4 != v4 || savedV6 != v6 {
+			t.Fatalf("expected node_ip_state=(%s,%s) for node %d without Telegram, got (%s,%s) (%v)", v4, v6, nid, savedV4, savedV6, err)
 		}
 		var recorded int64
 		if err := f.p.QueryRow(ctx, "SELECT traffic FROM rule_usage WHERE node_id=$1 AND rule_id=$2", nid, created.ID).Scan(&recorded); err != nil || recorded != int64(1000*(i+1)) {

@@ -81,7 +81,7 @@ func recordNodeIPs(ctx context.Context, tx pgx.Tx, node, generation, checked int
 }
 
 func acceptPublicIPReport(ctx context.Context, tx pgx.Tx, node int64, r *pb.PublicIPStatus, settings SystemSettings) error {
-	if r == nil || !settings.Telegram.Enabled || settings.Telegram.Token == "" || len(settings.Telegram.NotificationChatIDs) == 0 {
+	if r == nil {
 		return nil
 	}
 	var enabled bool
