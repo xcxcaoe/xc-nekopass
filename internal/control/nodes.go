@@ -7,6 +7,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nekopass/nekopass/internal/billing"
 	"github.com/nekopass/nekopass/internal/store"
+	"github.com/nekopass/nekopass/internal/tlsinbound"
 	"github.com/nekopass/nekopass/internal/tunnel"
 	"net"
 	"net/http"
@@ -370,6 +371,16 @@ func (s *Server) saveNodePart(w http.ResponseWriter, r *http.Request, part strin
 			}
 		}
 	}
+	var removedGroupPorts []int
+	if rows, qErr := tx.Query(ctx, `SELECT DISTINCT g.ingress_tls_port FROM node_group_members m JOIN node_groups g ON g.id=m.group_id WHERE m.node_id=$1 AND g.ingress_tls_port>0 AND NOT(m.group_id=ANY(COALESCE($2::bigint[],'{}')))`, id, v.GroupIDs); qErr == nil {
+		for rows.Next() {
+			var p int
+			if rows.Scan(&p) == nil && p > 0 {
+				removedGroupPorts = append(removedGroupPorts, p)
+			}
+		}
+		rows.Close()
+	}
 	if _, e = tx.Exec(ctx, "DELETE FROM node_group_members WHERE node_id=$1 AND NOT(group_id=ANY(COALESCE($2::bigint[],'{}')))", id, v.GroupIDs); e != nil {
 		s.dbError(w, e)
 		return
@@ -396,6 +407,12 @@ func (s *Server) saveNodePart(w http.ResponseWriter, r *http.Request, part strin
 				s.dbError(w, e)
 				return
 			}
+		}
+	}
+	if len(removedGroupPorts) > 0 {
+		if e = cleanupOrphanGroupTLSInbounds(ctx, tx, []int64{id}, removedGroupPorts); e != nil {
+			s.dbError(w, e)
+			return
 		}
 	}
 	if e = finishRules(ctx, tx); e != nil {
@@ -520,7 +537,7 @@ func (s *Server) nodeGroups(w http.ResponseWriter, r *http.Request) {
 	if !admin(w, r) {
 		return
 	}
-	rows, e := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.description,g.public_address,g.ingress_tls_port,g.group_kind,COALESCE(g.default_rule_id,0) AS default_rule_id,COALESCE(g.dns_config->>'enabled','false')='true' AS dns_enabled,g.dns_status,g.enabled,g.sort_order,g.strategy,g.health_interval_seconds,g.health_failures,g.health_successes,COALESCE((SELECT jsonb_agg(jsonb_build_object('node_id',node_id,'role',role,'weight',weight) ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'[]') AS members,COALESCE((SELECT array_agg(node_id ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'{}') AS node_ids,(SELECT count(*) FROM plan_node_groups WHERE group_id=g.id) AS plan_count,(SELECT count(*) FROM rules r WHERE r.ingress_group_id=g.id OR r.egress_group_id=g.id) AS rule_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled) AS ingress_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled AND n.last_seen>now()-interval '12 seconds') AS online_count FROM node_groups g ORDER BY g.sort_order,g.id`)
+	rows, e := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.description,g.public_address,g.ingress_tls_port,g.group_kind,COALESCE(g.default_rule_id,0) AS default_rule_id,g.tls_inbound_only,g.allow_empty_sni,g.allowed_sni,COALESCE(g.dns_config->>'enabled','false')='true' AS dns_enabled,g.dns_status,g.enabled,g.sort_order,g.strategy,g.health_interval_seconds,g.health_failures,g.health_successes,COALESCE((SELECT jsonb_agg(jsonb_build_object('node_id',node_id,'role',role,'weight',weight) ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'[]') AS members,COALESCE((SELECT array_agg(node_id ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'{}') AS node_ids,(SELECT count(*) FROM plan_node_groups WHERE group_id=g.id) AS plan_count,(SELECT count(*) FROM rules r WHERE r.ingress_group_id=g.id OR r.egress_group_id=g.id) AS rule_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled) AS ingress_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled AND n.last_seen>now()-interval '12 seconds') AS online_count FROM node_groups g ORDER BY g.sort_order,g.id`)
 	s.sendRows(w, rows, e)
 }
 func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
@@ -552,6 +569,83 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	creating := id == 0
+	var oldPort int
+	var oldTLSOnly bool
+	var oldNodeIDs []int64
+	if !creating {
+		if e = tx.QueryRow(ctx, "SELECT ingress_tls_port,tls_inbound_only FROM node_groups WHERE id=$1 FOR UPDATE", id).Scan(&oldPort, &oldTLSOnly); e != nil {
+			if errors.Is(e, pgx.ErrNoRows) {
+				fail(w, 404, "节点组不存在")
+			} else {
+				s.dbError(w, e)
+			}
+			return
+		}
+		if rows, qErr := tx.Query(ctx, "SELECT node_id FROM node_group_members WHERE group_id=$1", id); qErr == nil {
+			for rows.Next() {
+				var nid int64
+				if rows.Scan(&nid) == nil {
+					oldNodeIDs = append(oldNodeIDs, nid)
+				}
+			}
+			rows.Close()
+		}
+	}
+	tlsOnly := oldTLSOnly
+	if v.TLSInboundOnly != nil {
+		tlsOnly = *v.TLSInboundOnly
+	} else if creating {
+		tlsOnly = v.IngressTLSPort > 0 && v.GroupKind != "egress"
+	}
+	if v.IngressTLSPort == 0 {
+		tlsOnly = false
+	}
+	if tlsOnly {
+		var plainExists bool
+		if !creating {
+			if e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM rules WHERE ingress_group_id=$1 AND protocol='tcp' AND listen_port>0)", id).Scan(&plainExists); e != nil {
+				s.dbError(w, e)
+				return
+			}
+		}
+		if !plainExists && len(v.NodeIDs) > 0 {
+			if e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM rules WHERE node_id=ANY($1::bigint[]) AND protocol='tcp' AND tls_inbound_id IS NULL)", v.NodeIDs).Scan(&plainExists); e != nil {
+				s.dbError(w, e)
+				return
+			}
+		}
+		if plainExists {
+			fail(w, 409, "组内已有普通 TCP 端口规则，请先删除或改为共享 TLS SNI 规则后再开启防扫描仅 TLS 入站限制")
+			return
+		}
+	}
+	if len(v.AllowedSNI) > 0 && !creating {
+		allow := tlsinbound.Config{AllowedSNI: v.AllowedSNI}
+		rows, qErr := tx.Query(ctx, "SELECT sni_names FROM rules WHERE ingress_group_id=$1 AND protocol='tcp' AND listen_port=0", id)
+		if qErr != nil {
+			s.dbError(w, qErr)
+			return
+		}
+		var badSNI bool
+		for rows.Next() {
+			var raw []byte
+			if rows.Scan(&raw) == nil {
+				var names []string
+				if json.Unmarshal(raw, &names) == nil {
+					for _, name := range names {
+						if !allow.Allows(name) {
+							badSNI = true
+						}
+					}
+				}
+			}
+		}
+		rows.Close()
+		if badSNI {
+			fail(w, 409, "SNI 白名单范围未覆盖组内已有规则的 SNI，请先调整白名单或规则")
+			return
+		}
+	}
 	if creating {
 		e = tx.QueryRow(ctx, "INSERT INTO node_groups(name) VALUES($1) RETURNING id", v.Name).Scan(&id)
 		if e != nil {
@@ -570,7 +664,8 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	tag, e := tx.Exec(ctx, "UPDATE node_groups SET name=$2,description=$3,enabled=$4,sort_order=$5,strategy=$6,health_interval_seconds=$7,health_failures=$8,health_successes=$9,public_address=$10,ingress_tls_port=$11,group_kind=$12,default_rule_id=NULLIF($13,0) WHERE id=$1", id, v.Name, v.Description, v.Enabled, v.SortOrder, v.Strategy, v.HealthIntervalSeconds, v.HealthFailures, v.HealthSuccesses, v.PublicAddress, v.IngressTLSPort, v.GroupKind, v.DefaultRuleID)
+	allowedSNIJSON, _ := json.Marshal(v.AllowedSNI)
+	tag, e := tx.Exec(ctx, "UPDATE node_groups SET name=$2,description=$3,enabled=$4,sort_order=$5,strategy=$6,health_interval_seconds=$7,health_failures=$8,health_successes=$9,public_address=$10,ingress_tls_port=$11,group_kind=$12,default_rule_id=NULLIF($13,0),tls_inbound_only=$14,allow_empty_sni=$15,allowed_sni=$16 WHERE id=$1", id, v.Name, v.Description, v.Enabled, v.SortOrder, v.Strategy, v.HealthIntervalSeconds, v.HealthFailures, v.HealthSuccesses, v.PublicAddress, v.IngressTLSPort, v.GroupKind, v.DefaultRuleID, tlsOnly, v.AllowEmptySNI, allowedSNIJSON)
 	if e != nil {
 		s.dbError(w, e)
 		return
@@ -595,8 +690,22 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if tlsOnly && len(v.NodeIDs) > 0 {
+		if _, e = tx.Exec(ctx, "UPDATE nodes SET tls_inbound_only=true WHERE id=ANY($1::bigint[]) AND ingress_enabled", v.NodeIDs); e != nil {
+			s.dbError(w, e)
+			return
+		}
+	}
 	if v.IngressTLSPort > 0 {
 		if e = ensureIngressGroupTLSInbounds(ctx, tx, id, v.IngressTLSPort); e != nil {
+			s.dbError(w, e)
+			return
+		}
+	}
+	if oldPort > 0 {
+		affected := append([]int64{}, oldNodeIDs...)
+		affected = append(affected, v.NodeIDs...)
+		if e = cleanupOrphanGroupTLSInbounds(ctx, tx, affected, []int{oldPort}); e != nil {
 			s.dbError(w, e)
 			return
 		}

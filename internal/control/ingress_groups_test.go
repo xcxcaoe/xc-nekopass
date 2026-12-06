@@ -216,6 +216,9 @@ func TestGroupInstallAndMultiIngressMultiEgressBroadcast(t *testing.T) {
 		"ingress_tls_port":        8443,
 		"group_kind":              "ingress",
 		"default_rule_id":         adminRule.ID,
+		"tls_inbound_only":        true,
+		"allow_empty_sni":         false,
+		"allowed_sni":             []string{".example.com"},
 		"enabled":                 true,
 		"node_ids":                []int64{in1, in2, existingNodeID},
 		"strategy":                "least_connections",
@@ -225,20 +228,79 @@ func TestGroupInstallAndMultiIngressMultiEgressBroadcast(t *testing.T) {
 	})
 	securityStatus(t, saveGroupRes, 200)
 	var in1Instance string
-	if err := f.p.QueryRow(ctx, "SELECT instance_id FROM nodes WHERE id=$1", in1).Scan(&in1Instance); err != nil {
+	var in1TLSOnly bool
+	if err := f.p.QueryRow(ctx, "SELECT instance_id,tls_inbound_only FROM nodes WHERE id=$1", in1).Scan(&in1Instance, &in1TLSOnly); err != nil {
 		t.Fatal(err)
+	}
+	if !in1TLSOnly {
+		t.Fatalf("expected tls_inbound_only=true propagated to ingress member %d", in1)
 	}
 	fbMsg, err := stream.exchange(ctx, f.p, in1, &pb.AgentMessage{ProtocolVersion: 34, InstanceId: in1Instance})
 	if err != nil {
 		t.Fatal(err)
 	}
-	foundFallback := false
+	foundStrict := false
 	for _, ti := range fbMsg.Node.TlsInbounds {
-		if ti.Port == 8443 && ti.DefaultRuleId == adminRule.ID && !ti.RejectEmptySni {
-			foundFallback = true
+		if ti.Port == 8443 && ti.DefaultRuleId == adminRule.ID && ti.RejectEmptySni && len(ti.AllowedSni) == 1 && ti.AllowedSni[0] == ".example.com" {
+			foundStrict = true
 		}
 	}
-	if !foundFallback {
-		t.Fatalf("expected SharedTLSInbound port 8443 with DefaultRuleId=%d and RejectEmptySni=false, got %+v", adminRule.ID, fbMsg.Node.TlsInbounds)
+	if !foundStrict {
+		t.Fatalf("expected strict anti-scanning SharedTLSInbound (RejectEmptySni=true, AllowedSni=[.example.com]), got %+v", fbMsg.Node.TlsInbounds)
+	}
+
+	// Explicit allow_empty_sni=true opens bare-IP fallback, and changing ingress_tls_port cleans up orphaned 8443 listener.
+	saveGroupRes2 := f.request(f.admin, fmt.Sprintf("admin/node-groups/%d", inGroupID), "PUT", map[string]any{
+		"name":                    "ingress-fallback-test",
+		"public_address":          "entry.example.com",
+		"ingress_tls_port":        9444,
+		"group_kind":              "ingress",
+		"default_rule_id":         adminRule.ID,
+		"tls_inbound_only":        true,
+		"allow_empty_sni":         true,
+		"allowed_sni":             []string{".example.com"},
+		"enabled":                 true,
+		"node_ids":                []int64{in1, in2, existingNodeID},
+		"strategy":                "least_connections",
+		"health_interval_seconds": 5,
+		"health_failures":         3,
+		"health_successes":        2,
+	})
+	securityStatus(t, saveGroupRes2, 200)
+	fbMsg2, err := stream.exchange(ctx, f.p, in1, &pb.AgentMessage{ProtocolVersion: 34, InstanceId: in1Instance})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundNewPort := false
+	foundOldPort := false
+	for _, ti := range fbMsg2.Node.TlsInbounds {
+		if ti.Port == 8443 {
+			foundOldPort = true
+		}
+		if ti.Port == 9444 && ti.DefaultRuleId == adminRule.ID && !ti.RejectEmptySni {
+			foundNewPort = true
+		}
+	}
+	if foundOldPort || !foundNewPort {
+		t.Fatalf("expected orphan port 8443 cleaned up and 9444 active with allow_empty_sni=true, got %+v", fbMsg2.Node.TlsInbounds)
+	}
+
+	// Verify OS-rebuild recovery: an offline member re-running group install with empty current_token from same IP reuses existing node_id.
+	if _, err := f.p.Exec(ctx, "UPDATE nodes SET last_seen=now()-interval '2 minutes' WHERE id=$1", in2); err != nil {
+		t.Fatal(err)
+	}
+	rebuildReq := httptest.NewRequest(http.MethodPost, "/api/v1/node-install/redeem", strings.NewReader(`{"current_token":""}`))
+	rebuildReq.Header.Set("Authorization", "Bearer "+token)
+	rebuildReq.RemoteAddr = "198.51.100.11:54321"
+	rebuildRec := httptest.NewRecorder()
+	f.s.redeemInstall(rebuildRec, rebuildReq)
+	if rebuildRec.Code != 200 {
+		t.Fatalf("rebuild recovery failed: %d %s", rebuildRec.Code, rebuildRec.Body.String())
+	}
+	var rebuildOut struct {
+		NodeID int64 `json:"node_id"`
+	}
+	if err := json.Unmarshal(rebuildRec.Body.Bytes(), &rebuildOut); err != nil || rebuildOut.NodeID != in2 {
+		t.Fatalf("expected OS-rebuild group install to reuse offline node %d, got %+v", in2, rebuildOut)
 	}
 }

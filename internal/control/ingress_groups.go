@@ -140,7 +140,8 @@ func (s *Server) redeemGroupInstall(ctx context.Context, tx pgx.Tx, r *http.Requ
 
 	var groupName string
 	var tlsPort int
-	if e = tx.QueryRow(ctx, "SELECT name,ingress_tls_port FROM node_groups WHERE id=$1 FOR UPDATE", groupID).Scan(&groupName, &tlsPort); e != nil {
+	var groupTLSOnly bool
+	if e = tx.QueryRow(ctx, "SELECT name,ingress_tls_port,tls_inbound_only FROM node_groups WHERE id=$1 FOR UPDATE", groupID).Scan(&groupName, &tlsPort, &groupTLSOnly); e != nil {
 		return nil, 500, "", e
 	}
 
@@ -157,7 +158,7 @@ func (s *Server) redeemGroupInstall(ctx context.Context, tx pgx.Tx, r *http.Requ
 			if !alreadyMember && maxUses > 0 && useCount >= maxUses {
 				return nil, 409, "节点组安装凭证已达到最大使用次数", nil
 			}
-			if _, e = tx.Exec(ctx, "UPDATE nodes SET enabled=true,ingress_enabled=true WHERE id=$1", existingID); e != nil {
+			if _, e = tx.Exec(ctx, "UPDATE nodes SET enabled=true,ingress_enabled=true,tls_inbound_only=(tls_inbound_only OR $2) WHERE id=$1", existingID, tlsPort > 0 && groupTLSOnly); e != nil {
 				return nil, 500, "", e
 			}
 			if _, e = tx.Exec(ctx, `INSERT INTO node_group_members(group_id,node_id,weight,role) VALUES($1,$2,1,'active') ON CONFLICT DO NOTHING`, groupID, existingID); e != nil {
@@ -201,6 +202,72 @@ func (s *Server) redeemGroupInstall(ctx context.Context, tx pgx.Tx, r *http.Requ
 	if parsed := net.ParseIP(ip); parsed == nil {
 		ip = ""
 	}
+
+	// OS-rebuild recovery: if a freshly reinstalled machine from the same IP re-runs
+	// the group install command and matches a unique offline member in this group,
+	// reuse that node identity so the new Agent recovers cleanly via RestoreState
+	// instead of leaving a duplicate offline zombie node.
+	if currentToken == "" && ip != "" {
+		rows, qErr := tx.Query(ctx, `SELECT n.id, n.token
+			FROM node_group_members m
+			JOIN nodes n ON n.id=m.node_id
+			LEFT JOIN node_ip_state st ON st.node_id=n.id
+			WHERE m.group_id=$1
+			 AND (n.last_seen IS NULL OR n.last_seen<now()-interval '15 seconds')
+			 AND (n.public_address=$2 OR st.ipv4=$2 OR st.ipv6=$2)
+			ORDER BY n.id LIMIT 2`, groupID, ip)
+		if qErr != nil {
+			return nil, 500, "", qErr
+		}
+		type offlineMatch struct {
+			id    int64
+			token string
+		}
+		var matches []offlineMatch
+		for rows.Next() {
+			var m offlineMatch
+			if scanErr := rows.Scan(&m.id, &m.token); scanErr == nil {
+				matches = append(matches, m)
+			}
+		}
+		rows.Close()
+		if len(matches) == 1 {
+			reuseID := matches[0].id
+			reuseToken := matches[0].token
+			if reuseToken == "" {
+				reuseToken = Secret()
+				if _, e = tx.Exec(ctx, "UPDATE nodes SET token=$2,token_hash=$3 WHERE id=$1", reuseID, reuseToken, Hash(reuseToken)); e != nil {
+					return nil, 500, "", e
+				}
+			}
+			if _, e = tx.Exec(ctx, "UPDATE nodes SET enabled=true,ingress_enabled=true,tls_inbound_only=(tls_inbound_only OR $2) WHERE id=$1", reuseID, tlsPort > 0 && groupTLSOnly); e != nil {
+				return nil, 500, "", e
+			}
+			if tlsPort > 0 {
+				if e = ensureNodeTLSInboundPort(ctx, tx, reuseID, tlsPort); e != nil {
+					return nil, 500, "", e
+				}
+			}
+			if e = ensureIngressGroupTunnelLinks(ctx, tx, groupID); e != nil {
+				return nil, 500, "", e
+			}
+			if _, e = tx.Exec(ctx, `INSERT INTO rule_usage(node_id,rule_id,user_id)
+				SELECT $1,r.id,r.user_id FROM rules r WHERE r.ingress_group_id=$2 ON CONFLICT DO NOTHING`, reuseID, groupID); e != nil {
+				return nil, 500, "", e
+			}
+			if _, e = tx.Exec(ctx, "UPDATE node_group_install_tickets SET use_count=use_count+1 WHERE token_hash=$1", Hash(token)); e != nil {
+				return nil, 500, "", e
+			}
+			if e = store.New(tx).BumpRevision(ctx); e != nil {
+				return nil, 500, "", e
+			}
+			if e = tx.Commit(ctx); e != nil {
+				return nil, 500, "", e
+			}
+			return map[string]any{"node_id": reuseID, "server": controlInstallServer(v), "token": reuseToken, "version": v.AgentVersion, "download_base": v.ReleaseBaseURL}, 200, "", nil
+		}
+	}
+
 	nodeToken := Secret()
 	nodeName := fmt.Sprintf("%s-%s", groupName, ip)
 	if ip == "" {
@@ -219,7 +286,7 @@ func (s *Server) redeemGroupInstall(ctx context.Context, tx pgx.Tx, r *http.Requ
 	}
 
 	var nodeID int64
-	if e = tx.QueryRow(ctx, `INSERT INTO nodes(name,public_address,enabled,ingress_enabled,allow_direct,token,token_hash) VALUES($1,$2,true,true,true,$3,$4) RETURNING id`, nodeName, ip, nodeToken, Hash(nodeToken)).Scan(&nodeID); e != nil {
+	if e = tx.QueryRow(ctx, `INSERT INTO nodes(name,public_address,enabled,ingress_enabled,allow_direct,tls_inbound_only,token,token_hash) VALUES($1,$2,true,true,true,$3,$4,$5) RETURNING id`, nodeName, ip, tlsPort > 0 && groupTLSOnly, nodeToken, Hash(nodeToken)).Scan(&nodeID); e != nil {
 		return nil, 500, "", e
 	}
 	if _, e = tx.Exec(ctx, `INSERT INTO node_group_members(group_id,node_id,weight,role) VALUES($1,$2,1,'active') ON CONFLICT DO NOTHING`, groupID, nodeID); e != nil {
@@ -304,6 +371,23 @@ func ensureIngressGroupTLSInbounds(ctx context.Context, tx pgx.Tx, groupID int64
 		}
 	}
 	return nil
+}
+
+func cleanupOrphanGroupTLSInbounds(ctx context.Context, tx pgx.Tx, nodeIDs []int64, ports []int) error {
+	if len(nodeIDs) == 0 || len(ports) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `DELETE FROM node_tls_inbounds t
+		WHERE t.node_id = ANY($1::bigint[])
+		 AND t.port = ANY($2::integer[])
+		 AND (t.config->>'name') = t.port::text
+		 AND NOT EXISTS(SELECT 1 FROM rules r WHERE r.tls_inbound_id = t.id)
+		 AND NOT EXISTS(
+		  SELECT 1 FROM node_group_members m
+		  JOIN node_groups g ON g.id = m.group_id
+		  WHERE m.node_id = t.node_id AND m.role <> 'disabled' AND g.enabled AND g.ingress_tls_port = t.port
+		 )`, nodeIDs, ports)
+	return err
 }
 
 func ensureIngressGroupTunnelLinks(ctx context.Context, tx pgx.Tx, groupID int64) error {

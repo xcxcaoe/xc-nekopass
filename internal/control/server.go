@@ -139,6 +139,7 @@ func (s *Server) Handler(static http.Handler) http.Handler {
 	api.HandleFunc("GET /api/v1/admin/updates/panel", s.panelUpdateStatus)
 	api.HandleFunc("POST /api/v1/admin/updates/panel", s.updatePanel)
 	api.HandleFunc("POST /api/v1/admin/nodes/{id}/update", s.updateNode)
+	api.HandleFunc("POST /api/v1/admin/nodes/batch-update", s.batchUpdateNodes)
 	api.HandleFunc("PUT /api/v1/admin/settings", s.saveSettings)
 	api.HandleFunc("POST /api/v1/admin/settings/telegram/test", s.testTelegramMessage)
 	api.HandleFunc("POST /api/v1/admin/settings/api-key", s.rotateAPIKey)

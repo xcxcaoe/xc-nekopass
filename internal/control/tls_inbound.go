@@ -291,7 +291,15 @@ func appendTLSInboundControl(ctx context.Context, tx pgx.Tx, node int64, out *pb
 		 JOIN rules r ON r.id=g.default_rule_id AND r.ingress_group_id=g.id AND r.listen_port=0 AND r.protocol='tcp'
 		 JOIN users u ON u.id=r.user_id AND u.is_admin
 		 WHERE g.enabled AND g.ingress_tls_port=t.port AND g.default_rule_id IS NOT NULL
-		 ORDER BY g.id LIMIT 1),0)
+		 ORDER BY g.id LIMIT 1),0),
+		COALESCE((SELECT g.allow_empty_sni FROM node_groups g
+		 JOIN node_group_members m ON m.group_id=g.id AND m.node_id=t.node_id AND m.role<>'disabled'
+		 WHERE g.enabled AND g.ingress_tls_port=t.port AND g.default_rule_id IS NOT NULL
+		 ORDER BY g.id LIMIT 1),false),
+		COALESCE((SELECT g.allowed_sni FROM node_groups g
+		 JOIN node_group_members m ON m.group_id=g.id AND m.node_id=t.node_id AND m.role<>'disabled'
+		 WHERE g.enabled AND g.ingress_tls_port=t.port AND jsonb_array_length(g.allowed_sni)>0
+		 ORDER BY g.id LIMIT 1),'[]'::jsonb)
 		FROM node_tls_inbounds t WHERE t.node_id=$1 ORDER BY t.id`, node)
 	if err != nil {
 		return err
@@ -299,8 +307,9 @@ func appendTLSInboundControl(ctx context.Context, tx pgx.Tx, node int64, out *pb
 	defer rows.Close()
 	for rows.Next() {
 		var id, defaultRule, groupDefaultRule int64
-		var raw []byte
-		if err = rows.Scan(&id, &raw, &defaultRule, &groupDefaultRule); err != nil {
+		var groupAllowEmpty bool
+		var raw, groupAllowedRaw []byte
+		if err = rows.Scan(&id, &raw, &defaultRule, &groupDefaultRule, &groupAllowEmpty, &groupAllowedRaw); err != nil {
 			return err
 		}
 		cfg := tlsinbound.DefaultConfig()
@@ -313,9 +322,18 @@ func appendTLSInboundControl(ctx context.Context, tx pgx.Tx, node int64, out *pb
 		rejectEmpty := cfg.RejectEmptySNI
 		if defaultRule == 0 && groupDefaultRule > 0 {
 			defaultRule = groupDefaultRule
-			rejectEmpty = false
+			if groupAllowEmpty {
+				rejectEmpty = false
+			}
 		}
-		out.Node.TlsInbounds = append(out.Node.TlsInbounds, &pb.SharedTLSInbound{Id: id, Port: int32(cfg.Port), Enabled: cfg.Enabled, AllowedSni: cfg.AllowedSNI, RejectEmptySni: rejectEmpty, DefaultRuleId: defaultRule, ProxyAccept: cfg.ProxyAccept, MaxHandshakes: int32(cfg.MaxHandshakes), HandshakeTimeoutSeconds: int32(cfg.HandshakeTimeoutSeconds), Passthrough: true})
+		allowedSNI := cfg.AllowedSNI
+		if len(allowedSNI) == 0 && len(groupAllowedRaw) > 2 {
+			var gAllowed []string
+			if json.Unmarshal(groupAllowedRaw, &gAllowed) == nil && len(gAllowed) > 0 {
+				allowedSNI = gAllowed
+			}
+		}
+		out.Node.TlsInbounds = append(out.Node.TlsInbounds, &pb.SharedTLSInbound{Id: id, Port: int32(cfg.Port), Enabled: cfg.Enabled, AllowedSni: allowedSNI, RejectEmptySni: rejectEmpty, DefaultRuleId: defaultRule, ProxyAccept: cfg.ProxyAccept, MaxHandshakes: int32(cfg.MaxHandshakes), HandshakeTimeoutSeconds: int32(cfg.HandshakeTimeoutSeconds), Passthrough: true})
 	}
 	return rows.Err()
 }

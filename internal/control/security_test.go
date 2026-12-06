@@ -177,7 +177,7 @@ func TestSecurityAdminEndpointsAndCredentialConfusion(t *testing.T) {
 		{"GET", "admin/settings"}, {"PUT", "admin/settings"}, {"POST", "admin/settings/api-key"}, {"DELETE", "admin/settings/api-key"},
 		{"GET", "admin/announcement"}, {"PUT", "admin/announcement"}, {"PUT", "announcement"},
 		{"GET", "admin/plans"}, {"POST", "admin/plans"}, {"PUT", fmt.Sprintf("admin/plans/%d", f.plan)}, {"DELETE", fmt.Sprintf("admin/plans/%d", f.plan)},
-		{"GET", "admin/nodes"}, {"POST", "admin/nodes"}, {"PUT", "admin/nodes/1"}, {"DELETE", "admin/nodes/1"}, {"POST", "admin/nodes/1/install-command"},
+		{"GET", "admin/nodes"}, {"POST", "admin/nodes"}, {"PUT", "admin/nodes/1"}, {"DELETE", "admin/nodes/1"}, {"POST", "admin/nodes/1/install-command"}, {"POST", "admin/nodes/batch-update"},
 		{"GET", "admin/node-groups"}, {"POST", "admin/node-groups"}, {"PUT", "admin/node-groups/1"}, {"DELETE", "admin/node-groups/1"},
 		{"GET", "users"}, {"POST", "users"}, {"PUT", fmt.Sprintf("users/%d", f.admin)}, {"GET", "nodes"}, {"POST", "nodes"}, {"PUT", "nodes/1"},
 		{"GET", fmt.Sprintf("admin/users/%d/rules", f.other)}, {"POST", fmt.Sprintf("admin/users/%d/rules", f.other)},

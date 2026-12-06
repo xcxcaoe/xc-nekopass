@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	pb "github.com/nekopass/nekopass/internal/protocol"
+	"github.com/nekopass/nekopass/internal/tlsinbound"
 )
 
 type nodeGroupMember struct {
@@ -23,6 +24,9 @@ type nodeGroupInput struct {
 	GroupKind             string            `json:"group_kind"`
 	DefaultRuleID         int64             `json:"default_rule_id"`
 	GrantAllPlans         bool              `json:"grant_all_plans"`
+	TLSInboundOnly        *bool             `json:"tls_inbound_only,omitempty"`
+	AllowEmptySNI         bool              `json:"allow_empty_sni"`
+	AllowedSNI            []string          `json:"allowed_sni"`
 	Enabled               bool              `json:"enabled"`
 	SortOrder             int               `json:"sort_order"`
 	NodeIDs               []int64           `json:"node_ids"`
@@ -50,6 +54,24 @@ func (v *nodeGroupInput) normalize() error {
 	}
 	if v.DefaultRuleID < 0 {
 		return errors.New("默认兜底规则无效")
+	}
+	sniCfg := tlsinbound.Config{
+		Name:                    "group",
+		Port:                    443,
+		Enabled:                 true,
+		ProxyAccept:             "off",
+		AllowedSNI:              v.AllowedSNI,
+		RejectEmptySNI:          true,
+		UnknownSNIAction:        "reject",
+		MaxHandshakes:           128,
+		HandshakeTimeoutSeconds: 5,
+	}
+	if err := sniCfg.Normalize(); err != nil {
+		return err
+	}
+	v.AllowedSNI = sniCfg.AllowedSNI
+	if v.AllowedSNI == nil {
+		v.AllowedSNI = []string{}
 	}
 	if v.Strategy != "round_robin" && v.Strategy != "random" && v.Strategy != "least_connections" {
 		return errors.New("节点组负载策略无效")

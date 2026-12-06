@@ -145,3 +145,63 @@ func TestOfflineUpdateTimeoutIsUnconfirmedAndAcceptsLateCompletion(t *testing.T)
 		t.Fatal("late completion was discarded", state, err)
 	}
 }
+
+func TestBatchUpdateOnlineNodesAndOutdatedCount(t *testing.T) {
+	f := newSecurityFixture(t)
+	ctx := context.Background()
+	f.s.releaseChecked = time.Now()
+	f.s.releaseInfo = release.Info{Version: "v0.21.3"}
+
+	var outdated1, outdated2, upToDate, offline int64
+	if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,token_hash,enabled,protocol_version,agent_version,update_supported,last_seen) VALUES($1,$2,true,36,'v0.21.0',true,now()) RETURNING id", Secret(), Secret()).Scan(&outdated1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,token_hash,enabled,protocol_version,agent_version,update_supported,last_seen) VALUES($1,$2,true,36,'v0.21.2',true,now()) RETURNING id", Secret(), Secret()).Scan(&outdated2); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,token_hash,enabled,protocol_version,agent_version,update_supported,last_seen) VALUES($1,$2,true,36,'v0.21.3',true,now()) RETURNING id", Secret(), Secret()).Scan(&upToDate); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,token_hash,enabled,protocol_version,agent_version,update_supported,last_seen) VALUES($1,$2,true,36,'v0.21.0',true,now()-interval '2 minutes') RETURNING id", Secret(), Secret()).Scan(&offline); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.p.Exec(ctx, "DELETE FROM nodes WHERE id=ANY($1)", []int64{outdated1, outdated2, upToDate, offline})
+	})
+
+	securityStatus(t, f.request(f.user, "admin/nodes/batch-update", "POST", map[string]any{"version": "v0.21.3"}), 403)
+
+	checkRes := f.request(f.admin, "admin/updates", "GET", nil)
+	securityStatus(t, checkRes, 200)
+	var checkBody struct {
+		OutdatedOnlineCount int     `json:"outdated_online_count"`
+		OutdatedOnlineIDs   []int64 `json:"outdated_online_ids"`
+	}
+	if err := json.Unmarshal(checkRes.Body.Bytes(), &checkBody); err != nil || checkBody.OutdatedOnlineCount < 2 {
+		t.Fatalf("expected >=2 outdated online nodes, got %s (%v)", checkRes.Body.String(), err)
+	}
+
+	batchRes := f.request(f.admin, "admin/nodes/batch-update", "POST", map[string]any{
+		"version":  "v0.21.3",
+		"node_ids": []int64{outdated1, outdated2, upToDate, offline},
+	})
+	securityStatus(t, batchRes, 200)
+	var out struct {
+		Version     string  `json:"version"`
+		QueuedCount int     `json:"queued_count"`
+		QueuedIDs   []int64 `json:"queued_ids"`
+		Skipped     []struct {
+			ID     int64  `json:"id"`
+			Reason string `json:"reason"`
+		} `json:"skipped"`
+	}
+	if err := json.Unmarshal(batchRes.Body.Bytes(), &out); err != nil || out.QueuedCount != 2 || len(out.Skipped) != 2 {
+		t.Fatalf("expected 2 queued and 2 skipped, got %s (%v)", batchRes.Body.String(), err)
+	}
+	for _, nid := range []int64{outdated1, outdated2} {
+		var st string
+		if err := f.p.QueryRow(ctx, "SELECT state FROM node_updates WHERE node_id=$1 AND version='v0.21.3'", nid).Scan(&st); err != nil || st != "queued" {
+			t.Fatalf("expected node %d queued for v0.21.3, got %q (%v)", nid, st, err)
+		}
+	}
+}
