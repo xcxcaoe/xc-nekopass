@@ -20,6 +20,9 @@ type nodeGroupInput struct {
 	Description           string            `json:"description"`
 	PublicAddress         string            `json:"public_address"`
 	IngressTLSPort        int               `json:"ingress_tls_port"`
+	GroupKind             string            `json:"group_kind"`
+	DefaultRuleID         int64             `json:"default_rule_id"`
+	GrantAllPlans         bool              `json:"grant_all_plans"`
 	Enabled               bool              `json:"enabled"`
 	SortOrder             int               `json:"sort_order"`
 	NodeIDs               []int64           `json:"node_ids"`
@@ -37,6 +40,16 @@ func (v *nodeGroupInput) normalize() error {
 	}
 	if v.IngressTLSPort < 0 || v.IngressTLSPort > 65535 {
 		return errors.New("统一 TLS 入站端口无效")
+	}
+	v.GroupKind = strings.ToLower(strings.TrimSpace(v.GroupKind))
+	if v.GroupKind == "" {
+		v.GroupKind = "hybrid"
+	}
+	if v.GroupKind != "ingress" && v.GroupKind != "egress" && v.GroupKind != "hybrid" {
+		return errors.New("节点组用途无效")
+	}
+	if v.DefaultRuleID < 0 {
+		return errors.New("默认兜底规则无效")
 	}
 	if v.Strategy != "round_robin" && v.Strategy != "random" && v.Strategy != "least_connections" {
 		return errors.New("节点组负载策略无效")

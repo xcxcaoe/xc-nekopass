@@ -193,9 +193,20 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 		var before, owner int64
 		e = tx.QueryRow(ctx, "SELECT traffic,user_id FROM rule_usage WHERE node_id=$1 AND rule_id=$2 FOR UPDATE", nodeID, u.RuleId).Scan(&before, &owner)
 		if errors.Is(e, pgx.ErrNoRows) {
-			continue
-		}
-		if e != nil {
+			if u.Traffic == 0 {
+				continue
+			}
+			if e = tx.QueryRow(ctx, `SELECT r.user_id FROM rules r WHERE r.id=$2 AND (r.node_id=$1 OR (r.ingress_group_id IS NOT NULL AND EXISTS(SELECT 1 FROM node_group_members m WHERE m.group_id=r.ingress_group_id AND m.node_id=$1)))`, nodeID, u.RuleId).Scan(&owner); e != nil {
+				if errors.Is(e, pgx.ErrNoRows) {
+					continue
+				}
+				return nil, e
+			}
+			if _, e = tx.Exec(ctx, "INSERT INTO rule_usage(node_id,rule_id,user_id,traffic) VALUES($1,$2,$3,0) ON CONFLICT DO NOTHING", nodeID, u.RuleId, owner); e != nil {
+				return nil, e
+			}
+			before = 0
+		} else if e != nil {
 			return nil, e
 		}
 		if u.Traffic > before {
@@ -286,7 +297,7 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 	out.Node.ProxyTrustedCidrs = settings.ProxyTrustedCIDRs
 	out.Node.ProxyNyanpassCompat = settings.ProxyNyanpassCompat
 	out.Node.TargetDenyCidrs = settings.TargetDenyCIDRs
-	out.Node.ReportPublicIp = r.ProtocolVersion >= 18 && settings.Telegram.Enabled && settings.Telegram.Token != "" && len(settings.Telegram.NotificationChatIDs) > 0
+	out.Node.ReportPublicIp = r.ProtocolVersion >= 18
 	if e = tx.QueryRow(ctx, "SELECT udp_idle_timeout_seconds FROM nodes WHERE id=$1", nodeID).Scan(&out.Node.UdpIdleTimeoutSeconds); e != nil {
 		return nil, e
 	}

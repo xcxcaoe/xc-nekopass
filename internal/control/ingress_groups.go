@@ -138,12 +138,51 @@ func (s *Server) redeemGroupInstall(ctx context.Context, tx pgx.Tx, r *http.Requ
 		}
 	}
 
-	// Idempotent re-run on an already registered node belonging to this group.
+	var groupName string
+	var tlsPort int
+	if e = tx.QueryRow(ctx, "SELECT name,ingress_tls_port FROM node_groups WHERE id=$1 FOR UPDATE", groupID).Scan(&groupName, &tlsPort); e != nil {
+		return nil, 500, "", e
+	}
+
+	// Idempotent re-run or smooth onboarding on an already registered node.
 	if currentToken != "" {
 		var existingID int64
 		var existingHash, existingToken string
-		err := tx.QueryRow(ctx, `SELECT n.id,n.token_hash,n.token FROM nodes n JOIN node_group_members m ON m.node_id=n.id AND m.group_id=$1 WHERE n.token_hash=$2 FOR UPDATE`, groupID, Hash(currentToken)).Scan(&existingID, &existingHash, &existingToken)
+		err := tx.QueryRow(ctx, `SELECT n.id,n.token_hash,n.token FROM nodes n WHERE n.token_hash=$1 FOR UPDATE`, Hash(currentToken)).Scan(&existingID, &existingHash, &existingToken)
 		if err == nil && subtle.ConstantTimeCompare([]byte(Hash(currentToken)), []byte(existingHash)) == 1 {
+			var alreadyMember bool
+			if e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM node_group_members WHERE group_id=$1 AND node_id=$2)", groupID, existingID).Scan(&alreadyMember); e != nil {
+				return nil, 500, "", e
+			}
+			if !alreadyMember && maxUses > 0 && useCount >= maxUses {
+				return nil, 409, "节点组安装凭证已达到最大使用次数", nil
+			}
+			if _, e = tx.Exec(ctx, "UPDATE nodes SET enabled=true,ingress_enabled=true WHERE id=$1", existingID); e != nil {
+				return nil, 500, "", e
+			}
+			if _, e = tx.Exec(ctx, `INSERT INTO node_group_members(group_id,node_id,weight,role) VALUES($1,$2,1,'active') ON CONFLICT DO NOTHING`, groupID, existingID); e != nil {
+				return nil, 500, "", e
+			}
+			if tlsPort > 0 {
+				if e = ensureNodeTLSInboundPort(ctx, tx, existingID, tlsPort); e != nil {
+					return nil, 500, "", e
+				}
+			}
+			if e = ensureIngressGroupTunnelLinks(ctx, tx, groupID); e != nil {
+				return nil, 500, "", e
+			}
+			if _, e = tx.Exec(ctx, `INSERT INTO rule_usage(node_id,rule_id,user_id)
+				SELECT $1,r.id,r.user_id FROM rules r WHERE r.ingress_group_id=$2 ON CONFLICT DO NOTHING`, existingID, groupID); e != nil {
+				return nil, 500, "", e
+			}
+			if !alreadyMember {
+				if _, e = tx.Exec(ctx, "UPDATE node_group_install_tickets SET use_count=use_count+1 WHERE token_hash=$1", Hash(token)); e != nil {
+					return nil, 500, "", e
+				}
+				if e = store.New(tx).BumpRevision(ctx); e != nil {
+					return nil, 500, "", e
+				}
+			}
 			if existingToken == "" {
 				existingToken = currentToken
 			}
@@ -156,12 +195,6 @@ func (s *Server) redeemGroupInstall(ctx context.Context, tx pgx.Tx, r *http.Requ
 
 	if maxUses > 0 && useCount >= maxUses {
 		return nil, 409, "节点组安装凭证已达到最大使用次数", nil
-	}
-
-	var groupName string
-	var tlsPort int
-	if e = tx.QueryRow(ctx, "SELECT name,ingress_tls_port FROM node_groups WHERE id=$1 FOR UPDATE", groupID).Scan(&groupName, &tlsPort); e != nil {
-		return nil, 500, "", e
 	}
 
 	ip := strings.TrimSpace(s.clientIP(r))
@@ -198,6 +231,10 @@ func (s *Server) redeemGroupInstall(ctx context.Context, tx pgx.Tx, r *http.Requ
 		}
 	}
 	if e = ensureIngressGroupTunnelLinks(ctx, tx, groupID); e != nil {
+		return nil, 500, "", e
+	}
+	if _, e = tx.Exec(ctx, `INSERT INTO rule_usage(node_id,rule_id,user_id)
+		SELECT $1,r.id,r.user_id FROM rules r WHERE r.ingress_group_id=$2 ON CONFLICT DO NOTHING`, nodeID, groupID); e != nil {
 		return nil, 500, "", e
 	}
 	if _, e = tx.Exec(ctx, "UPDATE node_group_install_tickets SET use_count=use_count+1 WHERE token_hash=$1", Hash(token)); e != nil {
@@ -456,6 +493,7 @@ func (s *Server) syncSingleGroupDNS(ctx context.Context, groupID int64) error {
 		return err
 	}
 	var v4s, v6s []string
+	seenV4, seenV6 := map[string]bool{}, map[string]bool{}
 	online := 0
 	for rows.Next() {
 		var pub, ip4, ip6 string
@@ -465,14 +503,30 @@ func (s *Server) syncSingleGroupDNS(ctx context.Context, groupID int64) error {
 		}
 		online++
 		if p4 := net.ParseIP(strings.TrimSpace(ip4)); p4 != nil && p4.To4() != nil {
-			v4s = append(v4s, p4.String())
+			s4 := p4.String()
+			if !seenV4[s4] {
+				seenV4[s4] = true
+				v4s = append(v4s, s4)
+			}
 		} else if pp := net.ParseIP(strings.TrimSpace(pub)); pp != nil && pp.To4() != nil {
-			v4s = append(v4s, pp.String())
+			s4 := pp.String()
+			if !seenV4[s4] {
+				seenV4[s4] = true
+				v4s = append(v4s, s4)
+			}
 		}
 		if p6 := net.ParseIP(strings.TrimSpace(ip6)); p6 != nil && p6.To4() == nil {
-			v6s = append(v6s, p6.String())
+			s6 := p6.String()
+			if !seenV6[s6] {
+				seenV6[s6] = true
+				v6s = append(v6s, s6)
+			}
 		} else if pp := net.ParseIP(strings.TrimSpace(pub)); pp != nil && pp.To4() == nil {
-			v6s = append(v6s, pp.String())
+			s6 := pp.String()
+			if !seenV6[s6] {
+				seenV6[s6] = true
+				v6s = append(v6s, s6)
+			}
 		}
 	}
 	if err = rows.Err(); err != nil {
@@ -480,6 +534,13 @@ func (s *Server) syncSingleGroupDNS(ctx context.Context, groupID int64) error {
 		return err
 	}
 	rows.Close()
+
+	if !cfg.IPv4 {
+		v4s = nil
+	}
+	if !cfg.IPv6 {
+		v6s = nil
+	}
 
 	st := groupdns.Status{
 		OnlineNodes: online,
@@ -490,6 +551,13 @@ func (s *Server) syncSingleGroupDNS(ctx context.Context, groupID int64) error {
 	if online == 0 {
 		st.State = "skipped"
 		st.Error = "当前无在线入口节点，已跳过同步以防清空解析"
+		sb, _ := json.Marshal(st)
+		_, _ = s.Pool.Exec(ctx, "UPDATE node_groups SET dns_status=$2 WHERE id=$1", groupID, sb)
+		return errors.New(st.Error)
+	}
+	if len(v4s) == 0 && len(v6s) == 0 {
+		st.State = "skipped"
+		st.Error = "当前在线入口节点尚未上报有效的 IPv4/IPv6 地址，已跳过同步"
 		sb, _ := json.Marshal(st)
 		_, _ = s.Pool.Exec(ctx, "UPDATE node_groups SET dns_status=$2 WHERE id=$1", groupID, sb)
 		return errors.New(st.Error)

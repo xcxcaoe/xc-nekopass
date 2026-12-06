@@ -340,7 +340,13 @@ func putRule(ctx context.Context, tx pgx.Tx, actor store.User, id int64, in Rule
 		_, e = tx.Exec(ctx, "INSERT INTO rule_usage(node_id,rule_id,user_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", in.NodeID, id, in.UserID)
 	}
 	if e == nil && in.IngressGroupID != 0 {
-		e = ensureIngressGroupTunnelLinks(ctx, tx, in.IngressGroupID)
+		if _, e = tx.Exec(ctx, `INSERT INTO rule_usage(node_id,rule_id,user_id)
+			SELECT m.node_id,$2,$3 FROM node_group_members m
+			JOIN nodes n ON n.id=m.node_id AND n.ingress_enabled
+			WHERE m.group_id=$1 AND m.role<>'disabled'
+			ON CONFLICT DO NOTHING`, in.IngressGroupID, id, in.UserID); e == nil {
+			e = ensureIngressGroupTunnelLinks(ctx, tx, in.IngressGroupID)
+		}
 	}
 	return id, e
 }

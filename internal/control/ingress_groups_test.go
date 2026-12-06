@@ -80,6 +80,10 @@ func TestGroupInstallAndMultiIngressMultiEgressBroadcast(t *testing.T) {
 		t.Fatalf("expected two distinct nodes, got %d", in1)
 	}
 	t.Cleanup(func() {
+		_, _ = f.p.Exec(ctx, "DELETE FROM rule_traffic_minute WHERE node_id=ANY($1)", []int64{in1, in2, exit1, exit2})
+		_, _ = f.p.Exec(ctx, "DELETE FROM rule_usage WHERE node_id=ANY($1)", []int64{in1, in2, exit1, exit2})
+		_, _ = f.p.Exec(ctx, "DELETE FROM grants WHERE node_id=ANY($1)", []int64{in1, in2, exit1, exit2})
+		_, _ = f.p.Exec(ctx, "DELETE FROM node_ip_state WHERE node_id=ANY($1)", []int64{in1, in2, exit1, exit2})
 		_, _ = f.p.Exec(ctx, "DELETE FROM rules WHERE ingress_group_id=$1", inGroupID)
 		_, _ = f.p.Exec(ctx, "DELETE FROM node_groups WHERE id=ANY($1)", []int64{inGroupID, outGroupID})
 		_, _ = f.p.Exec(ctx, "DELETE FROM nodes WHERE id=ANY($1)", []int64{in1, in2, exit1, exit2})
@@ -125,5 +129,112 @@ func TestGroupInstallAndMultiIngressMultiEgressBroadcast(t *testing.T) {
 	}
 	if len(exitMsg.EgressRules) != 2 {
 		t.Fatalf("expected 2 egress rules (one per ingress node), got %+v", exitMsg.EgressRules)
+	}
+
+	// Verify ReportPublicIp is enabled without Telegram and rule_usage records traffic from both ingress nodes.
+	for i, nid := range []int64{in1, in2} {
+		var instanceID string
+		if err := f.p.QueryRow(ctx, "SELECT instance_id FROM nodes WHERE id=$1", nid).Scan(&instanceID); err != nil {
+			t.Fatal(err)
+		}
+		v4 := fmt.Sprintf("198.51.100.%d", 20+i)
+		v6 := fmt.Sprintf("2001:db8::%d", 20+i)
+		msg, err := stream.exchange(ctx, f.p, nid, &pb.AgentMessage{
+			ProtocolVersion: 34,
+			InstanceId:      instanceID,
+			RuleUsage:       []*pb.RuleUsage{{RuleId: created.ID, Traffic: int64(1000 * (i + 1))}},
+			PublicIp:        &pb.PublicIPStatus{CheckedUnix: 1796540000, Ipv4: v4, Ipv6: v6},
+		})
+		if err != nil {
+			t.Fatalf("report usage/ip on ingress %d: %v", nid, err)
+		}
+		if !msg.Node.ReportPublicIp {
+			t.Fatalf("expected ReportPublicIp=true without Telegram for ingress %d", nid)
+		}
+		var recorded int64
+		if err := f.p.QueryRow(ctx, "SELECT traffic FROM rule_usage WHERE node_id=$1 AND rule_id=$2", nid, created.ID).Scan(&recorded); err != nil || recorded != int64(1000*(i+1)) {
+			t.Fatalf("expected rule_usage=%d for node %d, got %d (%v)", 1000*(i+1), nid, recorded, err)
+		}
+	}
+
+	// Verify an existing standalone node smoothly joins the ingress group via group install command without duplication.
+	existingToken := Secret()
+	var existingNodeID int64
+	if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,token,token_hash,enabled,ingress_enabled,allow_direct) VALUES($1,$2,$3,true,false,true) RETURNING id", Secret(), existingToken, Hash(existingToken)).Scan(&existingNodeID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.p.Exec(ctx, "DELETE FROM rule_usage WHERE node_id=$1", existingNodeID)
+		_, _ = f.p.Exec(ctx, "DELETE FROM nodes WHERE id=$1", existingNodeID)
+	})
+	joinReq := httptest.NewRequest(http.MethodPost, "/api/v1/node-install/redeem", strings.NewReader(fmt.Sprintf(`{"current_token":%q}`, existingToken)))
+	joinReq.Header.Set("Authorization", "Bearer "+token)
+	joinReq.RemoteAddr = "198.51.100.30:12345"
+	joinRec := httptest.NewRecorder()
+	f.s.redeemInstall(joinRec, joinReq)
+	if joinRec.Code != 200 {
+		t.Fatalf("existing node group join failed: %d %s", joinRec.Code, joinRec.Body.String())
+	}
+	var joinOut struct {
+		NodeID int64 `json:"node_id"`
+	}
+	if err := json.Unmarshal(joinRec.Body.Bytes(), &joinOut); err != nil || joinOut.NodeID != existingNodeID {
+		t.Fatalf("expected existing node %d to join group, got %+v", existingNodeID, joinOut)
+	}
+	var inGroup bool
+	if err := f.p.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM node_group_members WHERE group_id=$1 AND node_id=$2)", inGroupID, existingNodeID).Scan(&inGroup); err != nil || !inGroup {
+		t.Fatalf("expected existing node %d in group %d", existingNodeID, inGroupID)
+	}
+
+	// Verify admin default fallback rule on ingress group sets DefaultRuleId and RejectEmptySni=false on SharedTLSInbound.
+	if _, err := f.p.Exec(ctx, "INSERT INTO user_node_groups(user_id,group_id) VALUES($1,$2) ON CONFLICT DO NOTHING", f.admin, inGroupID); err != nil {
+		t.Fatal(err)
+	}
+	adminRuleRes := f.request(f.admin, "rules", "POST", map[string]any{
+		"ingress_group_id": inGroupID,
+		"protocol":         "tcp",
+		"listen_port":      0,
+		"sni_names":        []string{"fallback.example.com"},
+		"targets":          []string{"127.0.0.1:443"},
+		"balance":          "round_robin",
+		"enabled":          true,
+	})
+	securityStatus(t, adminRuleRes, 200)
+	var adminRule struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(adminRuleRes.Body.Bytes(), &adminRule); err != nil || adminRule.ID == 0 {
+		t.Fatalf("invalid admin rule response: %s", adminRuleRes.Body.String())
+	}
+	saveGroupRes := f.request(f.admin, fmt.Sprintf("admin/node-groups/%d", inGroupID), "PUT", map[string]any{
+		"name":                    "ingress-fallback-test",
+		"public_address":          "entry.example.com",
+		"ingress_tls_port":        8443,
+		"group_kind":              "ingress",
+		"default_rule_id":         adminRule.ID,
+		"enabled":                 true,
+		"node_ids":                []int64{in1, in2, existingNodeID},
+		"strategy":                "least_connections",
+		"health_interval_seconds": 5,
+		"health_failures":         3,
+		"health_successes":        2,
+	})
+	securityStatus(t, saveGroupRes, 200)
+	var in1Instance string
+	if err := f.p.QueryRow(ctx, "SELECT instance_id FROM nodes WHERE id=$1", in1).Scan(&in1Instance); err != nil {
+		t.Fatal(err)
+	}
+	fbMsg, err := stream.exchange(ctx, f.p, in1, &pb.AgentMessage{ProtocolVersion: 34, InstanceId: in1Instance})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundFallback := false
+	for _, ti := range fbMsg.Node.TlsInbounds {
+		if ti.Port == 8443 && ti.DefaultRuleId == adminRule.ID && !ti.RejectEmptySni {
+			foundFallback = true
+		}
+	}
+	if !foundFallback {
+		t.Fatalf("expected SharedTLSInbound port 8443 with DefaultRuleId=%d and RejectEmptySni=false, got %+v", adminRule.ID, fbMsg.Node.TlsInbounds)
 	}
 }
