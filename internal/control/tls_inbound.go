@@ -365,6 +365,30 @@ func validateTLSRule(ctx context.Context, tx pgx.Tx, in *RuleInput, id int64) er
 		}
 
 	}
+	if len(in.SNINames) > 0 && cfg.Port > 0 {
+		var conflict bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM rules r
+				WHERE r.id<>$1 AND r.protocol='tcp' AND (r.sni_names ?| $3::text[])
+				 AND (
+				  (r.tls_inbound_id IS NOT NULL AND EXISTS(
+				   SELECT 1 FROM node_tls_inbounds ti WHERE ti.id=r.tls_inbound_id AND ti.node_id=$2 AND ti.port=$4
+				  ))
+				  OR (r.ingress_group_id IS NOT NULL AND r.listen_port=0 AND EXISTS(
+				   SELECT 1 FROM node_group_members m
+				   JOIN node_groups g ON g.id=m.group_id AND g.enabled AND g.ingress_tls_port=$4
+				   WHERE m.group_id=r.ingress_group_id AND m.node_id=$2 AND m.role<>'disabled'
+				  ))
+				 )
+			)
+		`, id, in.NodeID, in.SNINames, cfg.Port).Scan(&conflict); err != nil {
+			return err
+		}
+		if conflict {
+			return errors.New("SNI 域名与当前节点或所属入口负载组已有规则冲突")
+		}
+	}
 	return nil
 }
 func touchTLSInboundNode(ctx context.Context, tx pgx.Tx, node int64) error {

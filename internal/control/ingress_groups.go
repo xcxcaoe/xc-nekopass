@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/nekopass/nekopass/internal/groupdns"
 	"github.com/nekopass/nekopass/internal/store"
+	"github.com/nekopass/nekopass/internal/tlsinbound"
 )
 
 func (s *Server) ruleIngressGroups(w http.ResponseWriter, r *http.Request) {
@@ -828,9 +829,365 @@ func validateAndPrepareIngressGroupRule(ctx context.Context, tx pgx.Tx, in *Rule
 		`, in.IngressGroupID, id, in.ListenPort, in.Protocol).Scan(&portConflict); err != nil {
 			return err
 		}
-		if portConflict {
-			return errors.New("指定端口在入口组部分节点上已被占用")
+	return nil
+}
+
+func inferIngressGroupDefaultsFromNodes(ctx context.Context, tx pgx.Tx, nodeIDs []int64, currentAddr string, currentPort int) (string, int, error) {
+	if len(nodeIDs) == 0 {
+		return currentAddr, currentPort, nil
+	}
+	addr, port := currentAddr, currentPort
+	if addr == "" {
+		rows, err := tx.Query(ctx, "SELECT public_address FROM nodes WHERE id=ANY($1::bigint[]) AND public_address<>'' ORDER BY id", nodeIDs)
+		if err != nil {
+			return addr, port, err
+		}
+		for rows.Next() {
+			var pub string
+			if rows.Scan(&pub) == nil {
+				pub = strings.TrimSpace(pub)
+				if pub != "" && net.ParseIP(pub) == nil {
+					addr = pub
+					break
+				}
+			}
+		}
+		rows.Close()
+	}
+	if port == 0 {
+		var inferred int
+		err := tx.QueryRow(ctx, `
+			SELECT ti.port FROM rules r
+			JOIN node_tls_inbounds ti ON ti.id=r.tls_inbound_id
+			WHERE r.node_id=ANY($1::bigint[]) AND r.ingress_group_id IS NULL AND ti.port>0
+			ORDER BY r.id LIMIT 1
+		`, nodeIDs).Scan(&inferred)
+		if err == nil && inferred > 0 {
+			port = inferred
+		} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return addr, port, err
 		}
 	}
-	return nil
+	return addr, port, nil
+}
+
+func migrateMemberRulesToIngressGroup(ctx context.Context, tx pgx.Tx, groupID int64, nodeIDs []int64) (int, error) {
+	if len(nodeIDs) == 0 {
+		return 0, nil
+	}
+	var pubAddr, groupKind string
+	var tlsPort int
+	var tlsOnly bool
+	var allowedRaw []byte
+	if err := tx.QueryRow(ctx, "SELECT public_address,ingress_tls_port,tls_inbound_only,group_kind,allowed_sni FROM node_groups WHERE id=$1 FOR UPDATE", groupID).Scan(&pubAddr, &tlsPort, &tlsOnly, &groupKind, &allowedRaw); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, errors.New("节点组不存在")
+		}
+		return 0, err
+	}
+	if groupKind == "egress" {
+		return 0, errors.New("出口负载组不支持迁移入口转发规则")
+	}
+
+	newAddr, newPort, err := inferIngressGroupDefaultsFromNodes(ctx, tx, nodeIDs, pubAddr, tlsPort)
+	if err != nil {
+		return 0, err
+	}
+	if newAddr != pubAddr || newPort != tlsPort {
+		pubAddr = newAddr
+		tlsPort = newPort
+		if _, err = tx.Exec(ctx, "UPDATE node_groups SET public_address=$2,ingress_tls_port=$3 WHERE id=$1", groupID, pubAddr, tlsPort); err != nil {
+			return 0, err
+		}
+		if tlsPort > 0 {
+			if err = ensureIngressGroupTLSInbounds(ctx, tx, groupID, tlsPort); err != nil {
+				return 0, err
+			}
+		}
+	}
+
+	var allowedSNI []string
+	_ = json.Unmarshal(allowedRaw, &allowedSNI)
+	allowCfg := tlsinbound.Config{AllowedSNI: allowedSNI}
+
+	type pendingRule struct {
+		id           int64
+		userID       int64
+		protocol     string
+		listenPort   int
+		tlsInboundID int64
+		sniNames     []string
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT r.id, r.user_id, r.protocol, r.listen_port, COALESCE(r.tls_inbound_id, 0), r.sni_names
+		FROM rules r
+		WHERE r.node_id = ANY($1::bigint[]) AND r.ingress_group_id IS NULL
+		ORDER BY r.id
+		FOR UPDATE
+	`, nodeIDs)
+	if err != nil {
+		return 0, err
+	}
+	var list []pendingRule
+	for rows.Next() {
+		var item pendingRule
+		var rawSNI []byte
+		if err = rows.Scan(&item.id, &item.userID, &item.protocol, &item.listenPort, &item.tlsInboundID, &rawSNI); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		_ = json.Unmarshal(rawSNI, &item.sniNames)
+		list = append(list, item)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	if len(list) == 0 {
+		return 0, nil
+	}
+
+	var portMin, portMax int
+	if err = tx.QueryRow(ctx, `
+		SELECT COALESCE(MAX(n.port_min),1024), COALESCE(MIN(n.port_max),65535)
+		FROM node_group_members m
+		JOIN nodes n ON n.id=m.node_id AND n.enabled AND n.ingress_enabled
+		WHERE m.group_id=$1 AND m.role<>'disabled'
+	`, groupID).Scan(&portMin, &portMax); err != nil {
+		return 0, err
+	}
+
+	migrated := 0
+	for _, r := range list {
+		// Ensure the rule owner (and their plan, if any) keeps access to this ingress group.
+		if _, err = tx.Exec(ctx, `
+			INSERT INTO plan_node_groups(plan_id, group_id)
+			SELECT plan_id, $2 FROM users WHERE id=$1 AND plan_id IS NOT NULL
+			ON CONFLICT DO NOTHING
+		`, r.userID, groupID); err != nil {
+			return 0, err
+		}
+		if _, err = tx.Exec(ctx, `INSERT INTO user_node_groups(user_id, group_id) VALUES($1, $2) ON CONFLICT DO NOTHING`, r.userID, groupID); err != nil {
+			return 0, err
+		}
+
+		if r.tlsInboundID > 0 {
+			if tlsPort < 1 || tlsPort > 65535 {
+				return 0, errors.New("请先为入口负载组设置共享 TLS 端口（如 443）")
+			}
+			for _, sni := range r.sniNames {
+				if !allowCfg.Allows(sni) {
+					return 0, fmt.Errorf("迁移规则 #%d (SNI: %s) 失败：SNI 不在入口负载组允许的白名单范围内", r.id, sni)
+				}
+			}
+			var conflictID int64
+			err = tx.QueryRow(ctx, `
+				SELECT r2.id FROM rules r2
+				WHERE r2.id <> $1 AND r2.listen_port = 0 AND r2.protocol = 'tcp'
+				 AND (r2.sni_names ?| $3::text[])
+				 AND (
+				  r2.ingress_group_id = $2
+				  OR EXISTS(
+				   SELECT 1 FROM node_group_members m1
+				   JOIN node_group_members m2 ON m2.node_id = m1.node_id AND m2.role <> 'disabled'
+				   JOIN node_groups g2 ON g2.id = m2.group_id AND g2.enabled AND g2.ingress_tls_port = $4
+				   WHERE m1.group_id = $2 AND m1.role <> 'disabled' AND m2.group_id = r2.ingress_group_id
+				  )
+				  OR EXISTS(
+				   SELECT 1 FROM node_group_members m1
+				   JOIN node_tls_inbounds ti2 ON ti2.id = r2.tls_inbound_id AND ti2.node_id = m1.node_id AND ti2.port = $4
+				   WHERE m1.group_id = $2 AND m1.role <> 'disabled'
+				  )
+				 )
+				ORDER BY r2.id LIMIT 1
+			`, r.id, groupID, r.sniNames, tlsPort).Scan(&conflictID)
+			if err == nil && conflictID > 0 {
+				return 0, fmt.Errorf("迁移规则 #%d (SNI: %s) 失败：与规则 #%d 存在相同 SNI 冲突，请先删除重复规则后再迁移", r.id, strings.Join(r.sniNames, ", "), conflictID)
+			}
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return 0, err
+			}
+			if _, err = tx.Exec(ctx, `
+				UPDATE rules
+				SET node_id=NULL, ingress_group_id=$2, tls_inbound_id=NULL, listen_port=0, config_revision=(SELECT value+1 FROM revision WHERE id=1)
+				WHERE id=$1
+			`, r.id, groupID); err != nil {
+				return 0, err
+			}
+		} else {
+			if tlsOnly && r.protocol == "tcp" {
+				return 0, fmt.Errorf("规则 #%d 为普通 TCP 端口规则，当前入口负载组已开启防扫描「仅允许共享 TLS SNI 入站」，请先转为共享 TLS 规则或在高级选项中关闭该限制", r.id)
+			}
+			if portMin > portMax || r.listenPort < portMin || r.listenPort > portMax {
+				return 0, fmt.Errorf("迁移规则 #%d 失败：端口 %d 超出入口负载组成员允许的端口交集 %d–%d", r.id, r.listenPort, portMin, portMax)
+			}
+			var portConflict bool
+			if err = tx.QueryRow(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM node_group_members m
+					JOIN nodes n ON n.id=m.node_id AND n.ingress_enabled
+					WHERE m.group_id=$1 AND m.role<>'disabled'
+					 AND (
+					  EXISTS(SELECT 1 FROM rule_ports rp WHERE rp.node_id=m.node_id AND rp.listen_port=$3 AND COALESCE(rp.rule_id,0)<>$2 AND rp.protocol=$4)
+					  OR (n.tunnel_exit_enabled AND n.tunnel_listen_port=$3)
+					 )
+				)
+			`, groupID, r.id, r.listenPort, r.protocol).Scan(&portConflict); err != nil {
+				return 0, err
+			}
+			if portConflict {
+				return 0, fmt.Errorf("迁移规则 #%d 失败：监听端口 %d 在负载组其他节点上已被占用", r.id, r.listenPort)
+			}
+			if _, err = tx.Exec(ctx, `
+				UPDATE rules
+				SET node_id=NULL, ingress_group_id=$2, config_revision=(SELECT value+1 FROM revision WHERE id=1)
+				WHERE id=$1
+			`, r.id, groupID); err != nil {
+				return 0, err
+			}
+		}
+		migrated++
+	}
+
+	if migrated > 0 {
+		if tlsPort > 0 {
+			if err = ensureIngressGroupTLSInbounds(ctx, tx, groupID, tlsPort); err != nil {
+				return 0, err
+			}
+		}
+		if err = ensureIngressGroupTunnelLinks(ctx, tx, groupID); err != nil {
+			return 0, err
+		}
+		if _, err = tx.Exec(ctx, `
+			INSERT INTO rule_usage(node_id, rule_id, user_id)
+			SELECT m.node_id, r.id, r.user_id FROM rules r
+			JOIN node_group_members m ON m.group_id = r.ingress_group_id AND m.role <> 'disabled'
+			JOIN nodes n ON n.id = m.node_id AND n.ingress_enabled
+			WHERE r.ingress_group_id = $1
+			ON CONFLICT DO NOTHING
+		`, groupID); err != nil {
+			return 0, err
+		}
+		if _, err = tx.Exec(ctx, `
+			UPDATE nodes SET config_revision=(SELECT value+1 FROM revision WHERE id=1)
+			WHERE id IN (SELECT node_id FROM node_group_members WHERE group_id=$1)
+		`, groupID); err != nil {
+			return 0, err
+		}
+	}
+	return migrated, nil
+}
+
+func checkGroupMemberSNIConflicts(ctx context.Context, tx pgx.Tx, groupID int64) error {
+	var enabled bool
+	var tlsPort int
+	if err := tx.QueryRow(ctx, "SELECT enabled, ingress_tls_port FROM node_groups WHERE id=$1", groupID).Scan(&enabled, &tlsPort); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if !enabled || tlsPort < 1 || tlsPort > 65535 {
+		return nil
+	}
+	var r1ID, r2ID int64
+	err := tx.QueryRow(ctx, `
+		WITH member_nodes AS (
+			SELECT m.node_id
+			FROM node_group_members m
+			JOIN nodes n ON n.id = m.node_id AND n.enabled AND n.ingress_enabled
+			WHERE m.group_id = $1 AND m.role <> 'disabled'
+		),
+		node_port_rules AS (
+			SELECT mn.node_id, r.id AS rule_id, r.sni_names
+			FROM member_nodes mn
+			JOIN node_tls_inbounds ti ON ti.node_id = mn.node_id AND ti.port = $2
+			JOIN rules r ON r.tls_inbound_id = ti.id AND r.protocol = 'tcp'
+			UNION ALL
+			SELECT mn.node_id, r.id AS rule_id, r.sni_names
+			FROM member_nodes mn
+			JOIN node_group_members gm ON gm.node_id = mn.node_id AND gm.role <> 'disabled'
+			JOIN node_groups g ON g.id = gm.group_id AND g.enabled AND g.ingress_tls_port = $2
+			JOIN rules r ON r.ingress_group_id = g.id AND r.listen_port = 0 AND r.protocol = 'tcp'
+		)
+		SELECT a.rule_id, b.rule_id
+		FROM node_port_rules a
+		JOIN node_port_rules b ON a.node_id = b.node_id AND a.rule_id < b.rule_id
+		WHERE a.sni_names ?| ARRAY(SELECT jsonb_array_elements_text(b.sni_names))
+		ORDER BY a.rule_id, b.rule_id
+		LIMIT 1
+	`, groupID, tlsPort).Scan(&r1ID, &r2ID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("节点组内存在同端口重复 SNI 冲突（规则 #%d 与规则 #%d），请勾选「自动迁移现有单机规则」或先清理重复 SNI 规则", r1ID, r2ID)
+}
+
+func (s *Server) migrateNodeGroupRules(w http.ResponseWriter, r *http.Request) {
+	if !admin(w, r) {
+		return
+	}
+	id, valid := resourceID(w, r)
+	if !valid || id == 0 {
+		fail(w, 400, "节点组 ID 无效")
+		return
+	}
+	ctx := r.Context()
+	tx, err := s.ruleTx(ctx)
+	if err != nil {
+		s.dbError(w, err)
+		return
+	}
+	defer tx.Rollback(ctx)
+
+	var exists bool
+	if err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM node_groups WHERE id=$1)", id).Scan(&exists); err != nil {
+		s.dbError(w, err)
+		return
+	}
+	if !exists {
+		fail(w, 404, "节点组不存在")
+		return
+	}
+	rows, err := tx.Query(ctx, "SELECT node_id FROM node_group_members WHERE group_id=$1 AND role<>'disabled' ORDER BY node_id", id)
+	if err != nil {
+		s.dbError(w, err)
+		return
+	}
+	var nodeIDs []int64
+	for rows.Next() {
+		var nid int64
+		if err = rows.Scan(&nid); err != nil {
+			rows.Close()
+			s.dbError(w, err)
+			return
+		}
+		nodeIDs = append(nodeIDs, nid)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		s.dbError(w, err)
+		return
+	}
+	rows.Close()
+
+	migrated, err := migrateMemberRulesToIngressGroup(ctx, tx, id, nodeIDs)
+	if err != nil {
+		fail(w, 409, err.Error())
+		return
+	}
+	if err = checkGroupMemberSNIConflicts(ctx, tx, id); err != nil {
+		fail(w, 409, err.Error())
+		return
+	}
+	if err = finishRules(ctx, tx); err != nil {
+		s.dbError(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "migrated_count": migrated})
 }

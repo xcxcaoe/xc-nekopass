@@ -304,3 +304,132 @@ func TestGroupInstallAndMultiIngressMultiEgressBroadcast(t *testing.T) {
 		t.Fatalf("expected OS-rebuild group install to reuse offline node %d, got %+v", in2, rebuildOut)
 	}
 }
+
+func TestIngressGroupAutoRuleMigrationAndConflictPrevention(t *testing.T) {
+	f := newSecurityFixture(t)
+	ctx := context.Background()
+
+	var n1, n2 int64
+	if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,public_address,token_hash,enabled,ingress_enabled,allow_direct,protocol_version) VALUES($1,'entry-auto.example.com',$2,true,true,true,34) RETURNING id", "mig-n1-"+Secret()[:6], Hash(Secret())).Scan(&n1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,public_address,token_hash,enabled,ingress_enabled,allow_direct,protocol_version) VALUES($1,'203.0.113.20',$2,true,true,true,34) RETURNING id", "mig-n2-"+Secret()[:6], Hash(Secret())).Scan(&n2); err != nil {
+		t.Fatal(err)
+	}
+	testAuthorize(t, f.p, f.user, n1)
+	testAuthorize(t, f.p, f.user, n2)
+
+	var inbound1 int64
+	cfgBytes, _ := json.Marshal(map[string]any{
+		"name": "443", "port": 443, "enabled": true, "allowed_sni": []string{},
+		"proxy_accept": "off", "max_handshakes": 128, "default_rule_id": 0,
+		"reject_empty_sni": true, "unknown_sni_action": "reject", "handshake_timeout_seconds": 5,
+	})
+	if err := f.p.QueryRow(ctx, "INSERT INTO node_tls_inbounds(node_id,config,port) VALUES($1,$2,443) RETURNING id", n1, cfgBytes).Scan(&inbound1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a single-node shared TLS rule on n1 and seed historical usage.
+	r1Res := f.request(f.user, "rules", "POST", RuleInput{
+		NodeID: n1, TLSInboundID: inbound1, SNINames: []string{"app1.example.com"},
+		Protocol: "tcp", Targets: []string{"127.0.0.1:8443"}, Enabled: true,
+	})
+	securityStatus(t, r1Res, 200)
+	var r1 struct{ ID int64 }
+	_ = json.Unmarshal(r1Res.Body.Bytes(), &r1)
+	if _, err := f.p.Exec(ctx, "UPDATE rule_usage SET traffic=8888 WHERE node_id=$1 AND rule_id=$2", n1, r1.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create an ingress group with migrate_rules=true and empty domain/port: should infer both and migrate r1 in-place.
+	gRes := f.request(f.admin, "admin/node-groups", "POST", map[string]any{
+		"name":                    "auto-mig-" + Secret()[:6],
+		"group_kind":              "ingress",
+		"migrate_rules":           true,
+		"grant_all_plans":         false,
+		"enabled":                 true,
+		"node_ids":                []int64{n1, n2},
+		"strategy":                "least_connections",
+		"health_interval_seconds": 5,
+		"health_failures":         3,
+		"health_successes":        2,
+	})
+	securityStatus(t, gRes, 200)
+	var gOut struct {
+		ID            int64 `json:"id"`
+		MigratedCount int   `json:"migrated_count"`
+	}
+	if err := json.Unmarshal(gRes.Body.Bytes(), &gOut); err != nil || gOut.ID == 0 || gOut.MigratedCount != 1 {
+		t.Fatalf("expected migrated_count=1, got %s", gRes.Body.String())
+	}
+
+	var pubAddr, kind string
+	var tlsPort int
+	if err := f.p.QueryRow(ctx, "SELECT public_address,ingress_tls_port,group_kind FROM node_groups WHERE id=$1", gOut.ID).Scan(&pubAddr, &tlsPort, &kind); err != nil {
+		t.Fatal(err)
+	}
+	if pubAddr != "entry-auto.example.com" || tlsPort != 443 || kind != "ingress" {
+		t.Fatalf("expected inferred domain/port/kind, got %q %d %q", pubAddr, tlsPort, kind)
+	}
+
+	var ruleNodeID, ruleGroupID, ruleInboundID int64
+	if err := f.p.QueryRow(ctx, "SELECT COALESCE(node_id,0),COALESCE(ingress_group_id,0),COALESCE(tls_inbound_id,0) FROM rules WHERE id=$1", r1.ID).Scan(&ruleNodeID, &ruleGroupID, &ruleInboundID); err != nil {
+		t.Fatal(err)
+	}
+	if ruleNodeID != 0 || ruleGroupID != gOut.ID || ruleInboundID != 0 {
+		t.Fatalf("rule not migrated in-place: node=%d group=%d inbound=%d", ruleNodeID, ruleGroupID, ruleInboundID)
+	}
+
+	var n1Traffic int64
+	var n2UsageExists bool
+	if err := f.p.QueryRow(ctx, "SELECT traffic FROM rule_usage WHERE node_id=$1 AND rule_id=$2", n1, r1.ID).Scan(&n1Traffic); err != nil || n1Traffic != 8888 {
+		t.Fatalf("historical rule_usage lost: %v %d", err, n1Traffic)
+	}
+	if err := f.p.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM rule_usage WHERE node_id=$1 AND rule_id=$2)", n2, r1.ID).Scan(&n2UsageExists); err != nil || !n2UsageExists {
+		t.Fatalf("expected rule_usage backfilled for sibling node n2")
+	}
+
+	// Updating group without group_kind preserves existing 'ingress' kind.
+	putRes := f.request(f.admin, fmt.Sprintf("admin/node-groups/%d", gOut.ID), "PUT", map[string]any{
+		"name":                    "auto-mig-updated-" + Secret()[:6],
+		"public_address":          "entry-auto.example.com",
+		"ingress_tls_port":        443,
+		"enabled":                 true,
+		"node_ids":                []int64{n1, n2},
+		"strategy":                "least_connections",
+		"health_interval_seconds": 5,
+		"health_failures":         3,
+		"health_successes":        2,
+	})
+	securityStatus(t, putRes, 200)
+	if err := f.p.QueryRow(ctx, "SELECT group_kind FROM node_groups WHERE id=$1", gOut.ID).Scan(&kind); err != nil || kind != "ingress" {
+		t.Fatalf("expected group_kind preserved as ingress, got %q (%v)", kind, err)
+	}
+
+	// Creating a conflicting single-node TLS rule on n1 for the same SNI on port 443 must be blocked.
+	conflictRes := f.request(f.user, "rules", "POST", RuleInput{
+		NodeID: n1, TLSInboundID: inbound1, SNINames: []string{"app1.example.com"},
+		Protocol: "tcp", Targets: []string{"127.0.0.1:9443"}, Enabled: true,
+	})
+	securityStatus(t, conflictRes, 400)
+
+	// Creating a non-conflicting single-node rule on n2 and invoking one-click migrate-rules succeeds.
+	var inbound2 int64
+	if err := f.p.QueryRow(ctx, "SELECT id FROM node_tls_inbounds WHERE node_id=$1 AND port=443", n2).Scan(&inbound2); err != nil {
+		t.Fatal(err)
+	}
+	r2Res := f.request(f.user, "rules", "POST", RuleInput{
+		NodeID: n2, TLSInboundID: inbound2, SNINames: []string{"app2.example.com"},
+		Protocol: "tcp", Targets: []string{"127.0.0.1:8444"}, Enabled: true,
+	})
+	securityStatus(t, r2Res, 200)
+	migRes := f.request(f.admin, fmt.Sprintf("admin/node-groups/%d/migrate-rules", gOut.ID), "POST", map[string]any{})
+	securityStatus(t, migRes, 200)
+	var migOut struct {
+		OK            bool `json:"ok"`
+		MigratedCount int  `json:"migrated_count"`
+	}
+	if err := json.Unmarshal(migRes.Body.Bytes(), &migOut); err != nil || !migOut.OK || migOut.MigratedCount != 1 {
+		t.Fatalf("expected one-click migrate-rules migrated_count=1, got %s", migRes.Body.String())
+	}
+}

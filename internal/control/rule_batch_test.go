@@ -174,3 +174,93 @@ func TestRuleBatchEditSharedTLSPreservesSNIRouting(t *testing.T) {
 		t.Fatal("batch changed shared TLS identity or failed atomic validation")
 	}
 }
+
+func TestRuleBatchEditSharedTLSSwitchToIngressGroupAndNode(t *testing.T) {
+	f := newSecurityFixture(t)
+	ctx := context.Background()
+	var n1, n2 int64
+	if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,token_hash,enabled,ingress_enabled,allow_direct,protocol_version) VALUES($1,$2,true,true,true,34) RETURNING id", "btls-1-"+Secret()[:6], Hash(Secret())).Scan(&n1); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,token_hash,enabled,ingress_enabled,allow_direct,protocol_version) VALUES($1,$2,true,true,true,34) RETURNING id", "btls-2-"+Secret()[:6], Hash(Secret())).Scan(&n2); err != nil {
+		t.Fatal(err)
+	}
+	testAuthorize(t, f.p, f.user, n1)
+	testAuthorize(t, f.p, f.user, n2)
+
+	cfg := tlsinbound.DefaultConfig()
+	cfg.Name = "shared-443"
+	cfg.Port = 443
+	w := f.request(f.admin, fmt.Sprintf("admin/nodes/%d/tls-inbounds", n1), "PUT", map[string]any{"config": cfg})
+	securityStatus(t, w, 200)
+	var inb1 struct{ ID int64 }
+	_ = json.Unmarshal(w.Body.Bytes(), &inb1)
+
+	w = f.request(f.admin, fmt.Sprintf("admin/nodes/%d/tls-inbounds", n2), "PUT", map[string]any{"config": cfg})
+	securityStatus(t, w, 200)
+	var inb2 struct{ ID int64 }
+	_ = json.Unmarshal(w.Body.Bytes(), &inb2)
+
+	w = f.request(f.admin, "admin/node-groups", "POST", map[string]any{
+		"name":                    "btls-group-" + Secret()[:6],
+		"public_address":          "btls.example.test",
+		"ingress_tls_port":        443,
+		"group_kind":              "ingress",
+		"grant_all_plans":         false,
+		"enabled":                 true,
+		"node_ids":                []int64{n1, n2},
+		"strategy":                "least_connections",
+		"health_interval_seconds": 5,
+		"health_failures":         3,
+		"health_successes":        2,
+	})
+	securityStatus(t, w, 200)
+	var grp struct{ ID int64 }
+	_ = json.Unmarshal(w.Body.Bytes(), &grp)
+	if _, err := f.p.Exec(ctx, "INSERT INTO user_node_groups(user_id,group_id) VALUES($1,$2) ON CONFLICT DO NOTHING", f.user, grp.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	w = f.request(f.user, "rules", "POST", RuleInput{
+		NodeID: n1, TLSInboundID: inb1.ID, SNINames: []string{"switch.example.test"},
+		Protocol: "tcp", Targets: []string{"127.0.0.1:8443"}, Enabled: true,
+	})
+	securityStatus(t, w, 200)
+	var rule struct{ ID int64 }
+	_ = json.Unmarshal(w.Body.Bytes(), &rule)
+
+	// Batch move shared TLS rule from single node n1 into ingress group grp.
+	securityStatus(t, f.request(f.user, "rules/batch", "POST", map[string]any{
+		"ids":    []int64{rule.ID},
+		"action": "edit",
+		"patch":  map[string]any{"ingress_group_id": grp.ID},
+	}), 200)
+	var gotNode, gotGroup, gotInbound int64
+	var gotSNI []byte
+	if err := f.p.QueryRow(ctx, "SELECT COALESCE(node_id,0),COALESCE(ingress_group_id,0),COALESCE(tls_inbound_id,0),sni_names FROM rules WHERE id=$1", rule.ID).Scan(&gotNode, &gotGroup, &gotInbound, &gotSNI); err != nil {
+		t.Fatal(err)
+	}
+	if gotNode != 0 || gotGroup != grp.ID || gotInbound != 0 || string(gotSNI) != `["switch.example.test"]` {
+		t.Fatalf("unexpected group switch result: node=%d group=%d inbound=%d sni=%s", gotNode, gotGroup, gotInbound, string(gotSNI))
+	}
+
+	// Proxy accept on group shared TLS rule still rejected.
+	securityStatus(t, f.request(f.user, "rules/batch", "POST", map[string]any{
+		"ids":    []int64{rule.ID},
+		"action": "edit",
+		"patch":  map[string]any{"proxy_accept_enabled": true},
+	}), 400)
+
+	// Batch move back from ingress group to single node n2 automatically matches n2's 443 inbound.
+	securityStatus(t, f.request(f.user, "rules/batch", "POST", map[string]any{
+		"ids":    []int64{rule.ID},
+		"action": "edit",
+		"patch":  map[string]any{"node_id": n2},
+	}), 200)
+	if err := f.p.QueryRow(ctx, "SELECT COALESCE(node_id,0),COALESCE(ingress_group_id,0),COALESCE(tls_inbound_id,0),sni_names FROM rules WHERE id=$1", rule.ID).Scan(&gotNode, &gotGroup, &gotInbound, &gotSNI); err != nil {
+		t.Fatal(err)
+	}
+	if gotNode != n2 || gotGroup != 0 || gotInbound != inb2.ID || string(gotSNI) != `["switch.example.test"]` {
+		t.Fatalf("unexpected single-node switch result: node=%d group=%d inbound=%d sni=%s", gotNode, gotGroup, gotInbound, string(gotSNI))
+	}
+}

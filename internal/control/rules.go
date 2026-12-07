@@ -540,7 +540,7 @@ func (s *Server) applyBatch(w http.ResponseWriter, r *http.Request, in BatchInpu
 			var input RuleInput
 			input, e = loadRule(ctx, tx, id)
 			if e == nil {
-				e = in.Patch.apply(&input)
+				e = in.Patch.applyWithTx(ctx, tx, input.UserID, &input)
 			}
 			if e == nil {
 				_, e = putRule(ctx, tx, u, id, input)

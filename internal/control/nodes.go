@@ -31,6 +31,7 @@ type NodeInput struct {
 	Notes                  string              `json:"notes"`
 	Enabled                bool                `json:"enabled"`
 	GroupIDs               []int64             `json:"group_ids"`
+	MigrateRules           bool                `json:"migrate_rules,omitempty"`
 	ListenHost             string              `json:"listen_host"`
 	PortMin                int                 `json:"port_min"`
 	PortMax                int                 `json:"port_max"`
@@ -415,6 +416,43 @@ func (s *Server) saveNodePart(w http.ResponseWriter, r *http.Request, part strin
 			return
 		}
 	}
+	if v.MigrateRules && v.IngressEnabled && len(v.GroupIDs) > 0 {
+		rows, qErr := tx.Query(ctx, "SELECT id FROM node_groups WHERE id=ANY($1::bigint[]) AND group_kind<>'egress' ORDER BY id", v.GroupIDs)
+		if qErr != nil {
+			s.dbError(w, qErr)
+			return
+		}
+		var ingressGroups []int64
+		for rows.Next() {
+			var gid int64
+			if rows.Scan(&gid) == nil {
+				ingressGroups = append(ingressGroups, gid)
+			}
+		}
+		rows.Close()
+		if len(ingressGroups) == 1 {
+			if _, e = migrateMemberRulesToIngressGroup(ctx, tx, ingressGroups[0], []int64{id}); e != nil {
+				fail(w, 409, e.Error())
+				return
+			}
+		} else if len(ingressGroups) > 1 {
+			var hasLocalRules bool
+			if e = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM rules WHERE node_id=$1 AND ingress_group_id IS NULL)", id).Scan(&hasLocalRules); e != nil {
+				s.dbError(w, e)
+				return
+			}
+			if hasLocalRules {
+				fail(w, 409, "节点同时加入了多个入口负载组，请在目标入口负载组中执行规则迁移")
+				return
+			}
+		}
+	}
+	for _, g := range v.GroupIDs {
+		if e = checkGroupMemberSNIConflicts(ctx, tx, g); e != nil {
+			fail(w, 409, e.Error())
+			return
+		}
+	}
 	if e = finishRules(ctx, tx); e != nil {
 		s.dbError(w, e)
 		return
@@ -537,7 +575,7 @@ func (s *Server) nodeGroups(w http.ResponseWriter, r *http.Request) {
 	if !admin(w, r) {
 		return
 	}
-	rows, e := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.description,g.public_address,g.ingress_tls_port,g.group_kind,COALESCE(g.default_rule_id,0) AS default_rule_id,g.tls_inbound_only,g.allow_empty_sni,g.allowed_sni,COALESCE(g.dns_config->>'enabled','false')='true' AS dns_enabled,g.dns_status,g.enabled,g.sort_order,g.strategy,g.health_interval_seconds,g.health_failures,g.health_successes,COALESCE((SELECT jsonb_agg(jsonb_build_object('node_id',node_id,'role',role,'weight',weight) ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'[]') AS members,COALESCE((SELECT array_agg(node_id ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'{}') AS node_ids,(SELECT count(*) FROM plan_node_groups WHERE group_id=g.id) AS plan_count,(SELECT count(*) FROM rules r WHERE r.ingress_group_id=g.id OR r.egress_group_id=g.id) AS rule_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled) AS ingress_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled AND n.last_seen>now()-interval '12 seconds') AS online_count FROM node_groups g ORDER BY g.sort_order,g.id`)
+	rows, e := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.description,g.public_address,g.ingress_tls_port,g.group_kind,COALESCE(g.default_rule_id,0) AS default_rule_id,g.tls_inbound_only,g.allow_empty_sni,g.allowed_sni,COALESCE(g.dns_config->>'enabled','false')='true' AS dns_enabled,g.dns_status,g.enabled,g.sort_order,g.strategy,g.health_interval_seconds,g.health_failures,g.health_successes,COALESCE((SELECT jsonb_agg(jsonb_build_object('node_id',node_id,'role',role,'weight',weight) ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'[]') AS members,COALESCE((SELECT array_agg(node_id ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'{}') AS node_ids,(SELECT count(*) FROM plan_node_groups WHERE group_id=g.id) AS plan_count,(SELECT count(*) FROM rules r WHERE r.ingress_group_id=g.id OR r.egress_group_id=g.id) AS rule_count,(SELECT count(*) FROM rules r JOIN node_group_members m ON m.node_id=r.node_id WHERE m.group_id=g.id AND r.ingress_group_id IS NULL) AS unmigrated_rule_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled) AS ingress_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled AND n.last_seen>now()-interval '12 seconds') AS online_count FROM node_groups g ORDER BY g.sort_order,g.id`)
 	s.sendRows(w, rows, e)
 }
 func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
@@ -571,9 +609,10 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 	creating := id == 0
 	var oldPort int
 	var oldTLSOnly bool
+	var oldGroupKind string
 	var oldNodeIDs []int64
 	if !creating {
-		if e = tx.QueryRow(ctx, "SELECT ingress_tls_port,tls_inbound_only FROM node_groups WHERE id=$1 FOR UPDATE", id).Scan(&oldPort, &oldTLSOnly); e != nil {
+		if e = tx.QueryRow(ctx, "SELECT ingress_tls_port,tls_inbound_only,group_kind FROM node_groups WHERE id=$1 FOR UPDATE", id).Scan(&oldPort, &oldTLSOnly, &oldGroupKind); e != nil {
 			if errors.Is(e, pgx.ErrNoRows) {
 				fail(w, 404, "节点组不存在")
 			} else {
@@ -589,6 +628,23 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			rows.Close()
+		}
+	}
+	if v.GroupKind == "" {
+		if !creating && oldGroupKind != "" {
+			v.GroupKind = oldGroupKind
+		} else if v.PublicAddress != "" || v.IngressTLSPort > 0 {
+			v.GroupKind = "ingress"
+		} else {
+			v.GroupKind = "hybrid"
+		}
+	}
+	if v.MigrateRules && v.GroupKind != "egress" && len(v.NodeIDs) > 0 {
+		var inferErr error
+		v.PublicAddress, v.IngressTLSPort, inferErr = inferIngressGroupDefaultsFromNodes(ctx, tx, v.NodeIDs, v.PublicAddress, v.IngressTLSPort)
+		if inferErr != nil {
+			s.dbError(w, inferErr)
+			return
 		}
 	}
 	tlsOnly := oldTLSOnly
@@ -702,6 +758,20 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	migratedCount := 0
+	if v.MigrateRules && v.GroupKind != "egress" && len(v.NodeIDs) > 0 {
+		migratedCount, e = migrateMemberRulesToIngressGroup(ctx, tx, id, v.NodeIDs)
+		if e != nil {
+			fail(w, 409, e.Error())
+			return
+		}
+	}
+	if v.Enabled && v.GroupKind != "egress" {
+		if e = checkGroupMemberSNIConflicts(ctx, tx, id); e != nil {
+			fail(w, 409, e.Error())
+			return
+		}
+	}
 	if oldPort > 0 {
 		affected := append([]int64{}, oldNodeIDs...)
 		affected = append(affected, v.NodeIDs...)
@@ -742,7 +812,7 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 		s.dbError(w, e)
 		return
 	}
-	writeJSON(w, 200, map[string]int64{"id": id})
+	writeJSON(w, 200, map[string]any{"id": id, "migrated_count": migratedCount})
 }
 func (s *Server) deleteNodeGroup(w http.ResponseWriter, r *http.Request) {
 	if !admin(w, r) {

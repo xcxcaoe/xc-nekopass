@@ -24,6 +24,7 @@ type nodeGroupInput struct {
 	GroupKind             string            `json:"group_kind"`
 	DefaultRuleID         int64             `json:"default_rule_id"`
 	GrantAllPlans         bool              `json:"grant_all_plans"`
+	MigrateRules          bool              `json:"migrate_rules"`
 	TLSInboundOnly        *bool             `json:"tls_inbound_only,omitempty"`
 	AllowEmptySNI         bool              `json:"allow_empty_sni"`
 	AllowedSNI            []string          `json:"allowed_sni"`
@@ -46,10 +47,7 @@ func (v *nodeGroupInput) normalize() error {
 		return errors.New("统一 TLS 入站端口无效")
 	}
 	v.GroupKind = strings.ToLower(strings.TrimSpace(v.GroupKind))
-	if v.GroupKind == "" {
-		v.GroupKind = "hybrid"
-	}
-	if v.GroupKind != "ingress" && v.GroupKind != "egress" && v.GroupKind != "hybrid" {
+	if v.GroupKind != "" && v.GroupKind != "ingress" && v.GroupKind != "egress" && v.GroupKind != "hybrid" {
 		return errors.New("节点组用途无效")
 	}
 	if v.DefaultRuleID < 0 {
