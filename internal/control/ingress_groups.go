@@ -829,6 +829,10 @@ func validateAndPrepareIngressGroupRule(ctx context.Context, tx pgx.Tx, in *Rule
 		`, in.IngressGroupID, id, in.ListenPort, in.Protocol).Scan(&portConflict); err != nil {
 			return err
 		}
+		if portConflict {
+			return errors.New("指定端口在入口组部分节点上已被占用")
+		}
+	}
 	return nil
 }
 
