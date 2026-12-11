@@ -575,7 +575,7 @@ func (s *Server) nodeGroups(w http.ResponseWriter, r *http.Request) {
 	if !admin(w, r) {
 		return
 	}
-	rows, e := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.description,g.public_address,g.ingress_tls_port,g.group_kind,COALESCE(g.default_rule_id,0) AS default_rule_id,g.tls_inbound_only,g.allow_empty_sni,g.allowed_sni,COALESCE(g.dns_config->>'enabled','false')='true' AS dns_enabled,g.dns_status,g.enabled,g.sort_order,g.strategy,g.health_interval_seconds,g.health_failures,g.health_successes,COALESCE((SELECT jsonb_agg(jsonb_build_object('node_id',node_id,'role',role,'weight',weight) ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'[]') AS members,COALESCE((SELECT array_agg(node_id ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'{}') AS node_ids,(SELECT count(*) FROM plan_node_groups WHERE group_id=g.id) AS plan_count,(SELECT count(*) FROM rules r WHERE r.ingress_group_id=g.id OR r.egress_group_id=g.id) AS rule_count,(SELECT count(*) FROM rules r JOIN node_group_members m ON m.node_id=r.node_id WHERE m.group_id=g.id AND r.ingress_group_id IS NULL) AS unmigrated_rule_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled) AS ingress_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled AND n.last_seen>now()-interval '12 seconds') AS online_count FROM node_groups g ORDER BY g.sort_order,g.id`)
+	rows, e := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.description,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.group_kind,COALESCE(g.default_rule_id,0) AS default_rule_id,g.tls_inbound_only,g.allow_empty_sni,g.allowed_sni,COALESCE(g.dns_config->>'enabled','false')='true' AS dns_enabled,g.dns_status,g.enabled,g.sort_order,g.strategy,g.health_interval_seconds,g.health_failures,g.health_successes,COALESCE((SELECT jsonb_agg(jsonb_build_object('node_id',node_id,'role',role,'weight',weight) ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'[]') AS members,COALESCE((SELECT array_agg(node_id ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'{}') AS node_ids,(SELECT count(*) FROM plan_node_groups WHERE group_id=g.id) AS plan_count,(SELECT count(*) FROM rules r WHERE r.ingress_group_id=g.id OR r.egress_group_id=g.id) AS rule_count,(SELECT count(*) FROM rules r JOIN node_group_members m ON m.node_id=r.node_id WHERE m.group_id=g.id AND r.ingress_group_id IS NULL) AS unmigrated_rule_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled) AS ingress_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled AND n.last_seen>now()-interval '12 seconds') AS online_count FROM node_groups g ORDER BY g.sort_order,g.id`)
 	s.sendRows(w, rows, e)
 }
 func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
@@ -720,8 +720,26 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if v.IngressTLSPort > 0 && v.IngressQUICHopPorts != "" && len(v.NodeIDs) > 0 {
+		hopPorts, _, err := tlsinbound.ParseQUICHopPorts(v.IngressQUICHopPorts, v.IngressTLSPort)
+		if err != nil {
+			fail(w, 400, err.Error())
+			return
+		}
+		if len(hopPorts) > 0 {
+			conflict, err := udpPortsBusyOnNodes(ctx, tx, v.NodeIDs, hopPorts, 0)
+			if err != nil {
+				s.dbError(w, err)
+				return
+			}
+			if conflict {
+				fail(w, 409, "QUIC 跳跃端口范围内存在已被组内节点普通 UDP 规则或 UDP 隧道占用的端口，请调整端口段")
+				return
+			}
+		}
+	}
 	allowedSNIJSON, _ := json.Marshal(v.AllowedSNI)
-	tag, e := tx.Exec(ctx, "UPDATE node_groups SET name=$2,description=$3,enabled=$4,sort_order=$5,strategy=$6,health_interval_seconds=$7,health_failures=$8,health_successes=$9,public_address=$10,ingress_tls_port=$11,group_kind=$12,default_rule_id=NULLIF($13,0),tls_inbound_only=$14,allow_empty_sni=$15,allowed_sni=$16 WHERE id=$1", id, v.Name, v.Description, v.Enabled, v.SortOrder, v.Strategy, v.HealthIntervalSeconds, v.HealthFailures, v.HealthSuccesses, v.PublicAddress, v.IngressTLSPort, v.GroupKind, v.DefaultRuleID, tlsOnly, v.AllowEmptySNI, allowedSNIJSON)
+	tag, e := tx.Exec(ctx, "UPDATE node_groups SET name=$2,description=$3,enabled=$4,sort_order=$5,strategy=$6,health_interval_seconds=$7,health_failures=$8,health_successes=$9,public_address=$10,ingress_tls_port=$11,ingress_quic_hop_ports=$12,group_kind=$13,default_rule_id=NULLIF($14,0),tls_inbound_only=$15,allow_empty_sni=$16,allowed_sni=$17 WHERE id=$1", id, v.Name, v.Description, v.Enabled, v.SortOrder, v.Strategy, v.HealthIntervalSeconds, v.HealthFailures, v.HealthSuccesses, v.PublicAddress, v.IngressTLSPort, v.IngressQUICHopPorts, v.GroupKind, v.DefaultRuleID, tlsOnly, v.AllowEmptySNI, allowedSNIJSON)
 	if e != nil {
 		s.dbError(w, e)
 		return

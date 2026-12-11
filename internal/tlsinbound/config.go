@@ -3,15 +3,21 @@ package tlsinbound
 import (
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"golang.org/x/net/idna"
+	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 )
+
+const MaxQUICHopPorts = 200
 
 type Config struct {
 	Name                    string   `json:"name"`
 	Port                    int      `json:"port"`
+	QUICHopPorts            string   `json:"quic_hop_ports,omitempty"`
 	Enabled                 bool     `json:"enabled"`
 	ProxyAccept             string   `json:"proxy_accept"`
 	AllowedSNI              []string `json:"allowed_sni"`
@@ -148,7 +154,123 @@ func (c *Config) Normalize() error {
 	slices.Sort(out)
 	c.AllowedSNI = slices.Compact(out)
 
+	_, normalizedHop, err := ParseQUICHopPorts(c.QUICHopPorts, c.Port)
+	if err != nil {
+		return err
+	}
+	c.QUICHopPorts = normalizedHop
+
 	return nil
+}
+
+// ParseQUICHopPorts parses a comma- or whitespace-separated list of ports/ranges
+// (e.g. "20531-20580" or "20530-20580,20600-20620") into sorted unique extra UDP
+// hopping ports excluding primaryPort, along with a canonical range string.
+func ParseQUICHopPorts(spec string, primaryPort int) ([]int, string, error) {
+	spec = strings.TrimSpace(strings.ReplaceAll(spec, "，", ","))
+	if spec == "" {
+		return nil, "", nil
+	}
+	if len(spec) > 512 {
+		return nil, "", errors.New("QUIC 跳跃端口范围过长")
+	}
+	tokens := strings.FieldsFunc(spec, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t' || r == '\r' || r == '\n'
+	})
+	seen := make(map[int]bool)
+	extra := make([]int, 0)
+	for _, tok := range tokens {
+		if tok == "" {
+			continue
+		}
+		if strings.Contains(tok, "-") {
+			parts := strings.Split(tok, "-")
+			if len(parts) != 2 {
+				return nil, "", fmt.Errorf("QUIC 跳跃端口范围 %q 格式无效，示例：20531-20580", tok)
+			}
+			start, err1 := strconv.Atoi(strings.TrimSpace(parts[0]))
+			end, err2 := strconv.Atoi(strings.TrimSpace(parts[1]))
+			if err1 != nil || err2 != nil || start < 1 || end > 65535 || start > end {
+				return nil, "", fmt.Errorf("QUIC 跳跃端口范围 %q 无效，端口须在 1–65535 且起始不大于结束", tok)
+			}
+			if end-start+1 > MaxQUICHopPorts+1 {
+				return nil, "", fmt.Errorf("QUIC 跳跃端口数量不能超过 %d 个（推荐 30–100 个，兼顾抗国内 UDP 丢包与隐蔽防扫描）", MaxQUICHopPorts)
+			}
+			for p := start; p <= end; p++ {
+				if p == primaryPort || seen[p] {
+					continue
+				}
+				seen[p] = true
+				extra = append(extra, p)
+				if len(extra) > MaxQUICHopPorts {
+					return nil, "", fmt.Errorf("QUIC 跳跃端口数量不能超过 %d 个（推荐 30–100 个，兼顾抗国内 UDP 丢包与隐蔽防扫描）", MaxQUICHopPorts)
+				}
+			}
+		} else {
+			p, err := strconv.Atoi(tok)
+			if err != nil || p < 1 || p > 65535 {
+				return nil, "", fmt.Errorf("QUIC 跳跃端口 %q 无效，须为 1–65535", tok)
+			}
+			if p == primaryPort || seen[p] {
+				continue
+			}
+			seen[p] = true
+			extra = append(extra, p)
+			if len(extra) > MaxQUICHopPorts {
+				return nil, "", fmt.Errorf("QUIC 跳跃端口数量不能超过 %d 个（推荐 30–100 个，兼顾抗国内 UDP 丢包与隐蔽防扫描）", MaxQUICHopPorts)
+			}
+		}
+	}
+	if len(extra) == 0 {
+		return nil, "", nil
+	}
+	slices.Sort(extra)
+	var ranges []string
+	rStart, rEnd := extra[0], extra[0]
+	for _, p := range extra[1:] {
+		if p == rEnd+1 {
+			rEnd = p
+			continue
+		}
+		if rStart == rEnd {
+			ranges = append(ranges, strconv.Itoa(rStart))
+		} else {
+			ranges = append(ranges, fmt.Sprintf("%d-%d", rStart, rEnd))
+		}
+		rStart, rEnd = p, p
+	}
+	if rStart == rEnd {
+		ranges = append(ranges, strconv.Itoa(rStart))
+	} else {
+		ranges = append(ranges, fmt.Sprintf("%d-%d", rStart, rEnd))
+	}
+	return extra, strings.Join(ranges, ","), nil
+}
+
+// ParseTargetPortRange parses "host:port", "[IPv6]:port", or UDP port ranges
+// like "host:20001-23001" / "[IPv6]:20001-23001".
+func ParseTargetPortRange(raw string) (host string, startPort, endPort int, isRange bool, err error) {
+	h, p, e := net.SplitHostPort(strings.TrimSpace(raw))
+	if e != nil || h == "" || p == "" {
+		return "", 0, 0, false, errors.New("invalid target")
+	}
+	if strings.Contains(p, "-") {
+		parts := strings.Split(p, "-")
+		if len(parts) != 2 {
+			return "", 0, 0, false, errors.New("invalid target port range")
+		}
+		s, e1 := strconv.Atoi(parts[0])
+		en, e2 := strconv.Atoi(parts[1])
+		if e1 != nil || e2 != nil || s < 1 || en > 65535 || s > en {
+			return "", 0, 0, false, errors.New("invalid target port range")
+		}
+		return h, s, en, s != en, nil
+	}
+	n, pe := strconv.Atoi(p)
+	if pe != nil || n < 1 || n > 65535 {
+		return "", 0, 0, false, errors.New("invalid target port")
+	}
+	return h, n, n, false, nil
 }
 func (o *OriginTLS) Normalize() error {
 	if o.ServerName != "" {

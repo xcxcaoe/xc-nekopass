@@ -332,3 +332,32 @@ func ReadQUICInitialSNI(datagram []byte) (string, error) {
 	}
 	return name, nil
 }
+
+// ExtractQUICLongHeaderSCID extracts the plaintext Source Connection ID from a
+// QUIC v1/v2 Long Header packet (e.g. Server Initial or Handshake).
+// Returns ok=false if the packet is not a valid QUIC v1/v2 Long Header or the
+// SCID length is outside [4, 20] bytes.
+func ExtractQUICLongHeaderSCID(datagram []byte) ([]byte, bool) {
+	if len(datagram) < 11 {
+		return nil, false
+	}
+	if datagram[0]&0xc0 != 0xc0 {
+		return nil, false
+	}
+	version := binary.BigEndian.Uint32(datagram[1:5])
+	if version != quicVersion1 && version != quicVersion2 {
+		return nil, false
+	}
+	dcidLen := int(datagram[5])
+	if dcidLen > 20 || 6+dcidLen >= len(datagram) {
+		return nil, false
+	}
+	scidOffset := 6 + dcidLen
+	scidLen := int(datagram[scidOffset])
+	if scidLen < 4 || scidLen > 20 || scidOffset+1+scidLen > len(datagram) {
+		return nil, false
+	}
+	out := make([]byte, scidLen)
+	copy(out, datagram[scidOffset+1:scidOffset+1+scidLen])
+	return out, true
+}

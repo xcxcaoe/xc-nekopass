@@ -667,7 +667,7 @@ func (e *Engine) Close() {
 	}
 	for _, l := range e.quicInbounds {
 		l.cancel()
-		l.conn.Close()
+		l.closeAllConns()
 		for _, route := range l.snapshot.Load().routes {
 			route.cancel()
 		}

@@ -111,6 +111,24 @@ func (s *Server) saveTLSInbound(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "端口已被转发规则、隧道或其他 TLS 入口占用")
 		return
 	}
+	if cfg.QUICHopPorts != "" {
+		hopPorts, _, hopErr := tlsinbound.ParseQUICHopPorts(cfg.QUICHopPorts, cfg.Port)
+		if hopErr != nil {
+			fail(w, 400, hopErr.Error())
+			return
+		}
+		if len(hopPorts) > 0 {
+			busy, busyErr := udpPortsBusyOnNodes(ctx, tx, []int64{node}, hopPorts, 0)
+			if busyErr != nil {
+				s.dbError(w, busyErr)
+				return
+			}
+			if busy {
+				fail(w, 409, "QUIC 跳跃端口范围内存在已被普通 UDP 规则或 UDP 隧道占用的端口")
+				return
+			}
+		}
+	}
 	if cfg.DefaultRuleID != 0 {
 		var valid bool
 		err = tx.QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM rules r JOIN users u ON u.id=r.user_id WHERE r.id=$1 AND r.node_id=$2 AND r.tls_inbound_id=$3 AND u.is_admin)", cfg.DefaultRuleID, node, in.ID).Scan(&valid)
@@ -268,7 +286,7 @@ func (s *Server) tlsInboundPolicy(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) tlsInboundChoices(w http.ResponseWriter, r *http.Request) {
 	u := ruleActor(r)
-	rows, err := s.Pool.Query(r.Context(), `SELECT t.id,t.node_id,t.port,t.config->>'name' name,t.config->'allowed_sni' allowed_sni FROM node_tls_inbounds t JOIN user_nodes un ON un.node_id=t.node_id AND un.user_id=$1 JOIN nodes n ON n.id=t.node_id WHERE n.ingress_enabled AND t.config->>'enabled'='true' ORDER BY t.id`, u.ID)
+	rows, err := s.Pool.Query(r.Context(), `SELECT t.id,t.node_id,t.port,COALESCE(t.config->>'quic_hop_ports','') AS quic_hop_ports,t.config->>'name' name,t.config->'allowed_sni' allowed_sni FROM node_tls_inbounds t JOIN user_nodes un ON un.node_id=t.node_id AND un.user_id=$1 JOIN nodes n ON n.id=t.node_id WHERE n.ingress_enabled AND t.config->>'enabled'='true' ORDER BY t.id`, u.ID)
 	if err != nil {
 		s.dbError(w, err)
 		return
@@ -299,7 +317,11 @@ func appendTLSInboundControl(ctx context.Context, tx pgx.Tx, node int64, out *pb
 		COALESCE((SELECT g.allowed_sni FROM node_groups g
 		 JOIN node_group_members m ON m.group_id=g.id AND m.node_id=t.node_id AND m.role<>'disabled'
 		 WHERE g.enabled AND g.ingress_tls_port=t.port AND jsonb_array_length(g.allowed_sni)>0
-		 ORDER BY g.id LIMIT 1),'[]'::jsonb)
+		 ORDER BY g.id LIMIT 1),'[]'::jsonb),
+		COALESCE((SELECT g.ingress_quic_hop_ports FROM node_groups g
+		 JOIN node_group_members m ON m.group_id=g.id AND m.node_id=t.node_id AND m.role<>'disabled'
+		 WHERE g.enabled AND g.ingress_tls_port=t.port AND g.ingress_quic_hop_ports<>''
+		 ORDER BY g.id LIMIT 1),'')
 		FROM node_tls_inbounds t WHERE t.node_id=$1 ORDER BY t.id`, node)
 	if err != nil {
 		return err
@@ -309,7 +331,8 @@ func appendTLSInboundControl(ctx context.Context, tx pgx.Tx, node int64, out *pb
 		var id, defaultRule, groupDefaultRule int64
 		var groupAllowEmpty bool
 		var raw, groupAllowedRaw []byte
-		if err = rows.Scan(&id, &raw, &defaultRule, &groupDefaultRule, &groupAllowEmpty, &groupAllowedRaw); err != nil {
+		var groupHopPorts string
+		if err = rows.Scan(&id, &raw, &defaultRule, &groupDefaultRule, &groupAllowEmpty, &groupAllowedRaw, &groupHopPorts); err != nil {
 			return err
 		}
 		cfg := tlsinbound.DefaultConfig()
@@ -333,7 +356,13 @@ func appendTLSInboundControl(ctx context.Context, tx pgx.Tx, node int64, out *pb
 				allowedSNI = gAllowed
 			}
 		}
-		out.Node.TlsInbounds = append(out.Node.TlsInbounds, &pb.SharedTLSInbound{Id: id, Port: int32(cfg.Port), Enabled: cfg.Enabled, AllowedSni: allowedSNI, RejectEmptySni: rejectEmpty, DefaultRuleId: defaultRule, ProxyAccept: cfg.ProxyAccept, MaxHandshakes: int32(cfg.MaxHandshakes), HandshakeTimeoutSeconds: int32(cfg.HandshakeTimeoutSeconds), Passthrough: true})
+		hopPorts := cfg.QUICHopPorts
+		if hopPorts == "" && groupHopPorts != "" {
+			if _, norm, err := tlsinbound.ParseQUICHopPorts(groupHopPorts, cfg.Port); err == nil {
+				hopPorts = norm
+			}
+		}
+		out.Node.TlsInbounds = append(out.Node.TlsInbounds, &pb.SharedTLSInbound{Id: id, Port: int32(cfg.Port), Enabled: cfg.Enabled, AllowedSni: allowedSNI, RejectEmptySni: rejectEmpty, DefaultRuleId: defaultRule, ProxyAccept: cfg.ProxyAccept, MaxHandshakes: int32(cfg.MaxHandshakes), HandshakeTimeoutSeconds: int32(cfg.HandshakeTimeoutSeconds), Passthrough: true, QuicHopPorts: hopPorts})
 	}
 	return rows.Err()
 }
@@ -362,6 +391,13 @@ func validateTLSRule(ctx context.Context, tx pgx.Tx, in *RuleInput, id int64) er
 			}
 			if quicConflict {
 				return errors.New("监听端口已被当前节点的共享 QUIC/UDP SNI 入站占用")
+			}
+			hopConflict, err := udpPortInQUICHopOnNodes(ctx, tx, []int64{in.NodeID}, in.ListenPort)
+			if err != nil {
+				return err
+			}
+			if hopConflict {
+				return errors.New("监听端口已被当前节点的共享 QUIC 跳跃端口段占用")
 			}
 		}
 		return nil
@@ -433,4 +469,85 @@ func touchTLSInboundNode(ctx context.Context, tx pgx.Tx, node int64) error {
 	}
 	_, err := tx.Exec(ctx, "UPDATE rules SET config_revision=(SELECT value+1 FROM revision WHERE id=1) WHERE node_id=$1", node)
 	return err
+}
+
+func udpPortsBusyOnNodes(ctx context.Context, tx pgx.Tx, nodeIDs []int64, ports []int, ignoreRuleID int64) (bool, error) {
+	if len(nodeIDs) == 0 || len(ports) == 0 {
+		return false, nil
+	}
+	portArr := make([]int32, len(ports))
+	for i, p := range ports {
+		portArr[i] = int32(p)
+	}
+	var busy bool
+	err := tx.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM rule_ports rp
+			WHERE rp.node_id=ANY($1::bigint[]) AND rp.protocol='udp' AND rp.listen_port=ANY($2::integer[]) AND COALESCE(rp.rule_id,0)<>$3
+		) OR EXISTS(
+			SELECT 1 FROM nodes n
+			WHERE n.id=ANY($1::bigint[]) AND n.tunnel_exit_enabled AND n.tunnel_listen_port=ANY($2::integer[])
+			 AND n.tunnel_protocol IN ('plain_udp','dtls_udp','random_udp','tls_h3')
+		)
+	`, nodeIDs, portArr, ignoreRuleID).Scan(&busy)
+	return busy, err
+}
+
+func udpPortInQUICHopOnNodes(ctx context.Context, tx pgx.Tx, nodeIDs []int64, port int) (bool, error) {
+	if len(nodeIDs) == 0 || port <= 0 {
+		return false, nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT t.port, COALESCE(t.config->>'quic_hop_ports','')
+		FROM node_tls_inbounds t
+		WHERE t.node_id=ANY($1::bigint[]) AND COALESCE(t.config->>'quic_hop_ports','')<>''
+		UNION ALL
+		SELECT g.ingress_tls_port, g.ingress_quic_hop_ports
+		FROM node_group_members m
+		JOIN node_groups g ON g.id=m.group_id AND g.enabled
+		WHERE m.node_id=ANY($1::bigint[]) AND m.role<>'disabled' AND g.ingress_tls_port>0 AND g.ingress_quic_hop_ports<>''
+	`, nodeIDs)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var basePort int
+		var spec string
+		if err = rows.Scan(&basePort, &spec); err != nil {
+			return false, err
+		}
+		extras, _, parseErr := tlsinbound.ParseQUICHopPorts(spec, basePort)
+		if parseErr != nil {
+			continue
+		}
+		for _, p := range extras {
+			if p == port {
+				return true, nil
+			}
+		}
+	}
+	return false, rows.Err()
+}
+
+func udpPortInQUICHopOnGroup(ctx context.Context, tx pgx.Tx, groupID int64, port int) (bool, error) {
+	rows, err := tx.Query(ctx, `SELECT m.node_id FROM node_group_members m JOIN nodes n ON n.id=m.node_id AND n.ingress_enabled WHERE m.group_id=$1 AND m.role<>'disabled'`, groupID)
+	if err != nil {
+		return false, err
+	}
+	var nodeIDs []int64
+	for rows.Next() {
+		var nid int64
+		if err = rows.Scan(&nid); err != nil {
+			rows.Close()
+			return false, err
+		}
+		nodeIDs = append(nodeIDs, nid)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return false, err
+	}
+	return udpPortInQUICHopOnNodes(ctx, tx, nodeIDs, port)
 }

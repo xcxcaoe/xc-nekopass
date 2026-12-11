@@ -8,12 +8,14 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"path/filepath"
 	"testing"
 	"time"
 
 	pb "github.com/nekopass/nekopass/internal/protocol"
+	"google.golang.org/protobuf/proto"
 )
 
 func buildTestQUICInitialForAgent(t *testing.T, sni string) []byte {
@@ -250,6 +252,173 @@ func TestQUICSharedInboundSNIRoutingAndAntiScanning(t *testing.T) {
 		probeCli.Close()
 		if err == nil {
 			t.Fatalf("anti-scanning probe should be silently dropped, got %d bytes", n)
+		}
+	}
+}
+
+func TestQUICPortHoppingAndDCIDMigration(t *testing.T) {
+	// Verify protobuf wire round-trip for SharedTLSInbound.QuicHopPorts.
+	pbOrig := &pb.SharedTLSInbound{Id: 7, Port: 20530, Enabled: true, Passthrough: true, QuicHopPorts: "20531-20580"}
+	wire, err := proto.Marshal(pbOrig)
+	if err != nil {
+		t.Fatalf("proto marshal failed: %v", err)
+	}
+	var pbDecoded pb.SharedTLSInbound
+	if err := proto.Unmarshal(wire, &pbDecoded); err != nil {
+		t.Fatalf("proto unmarshal failed: %v", err)
+	}
+	if pbDecoded.GetQuicHopPorts() != "20531-20580" {
+		t.Fatalf("expected QuicHopPorts=20531-20580 after round-trip, got %q", pbDecoded.GetQuicHopPorts())
+	}
+
+	serverSCID := []byte{0x91, 0x82, 0x73, 0x64, 0x55, 0x46, 0x37, 0x28}
+	// Mock Hysteria2/QUIC backend: replies with a QUIC v1 Long Header Server Initial
+	// carrying serverSCID on first packet, and echoes subsequent 1-RTT packets.
+	backendPC, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { backendPC.Close() })
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, addr, err := backendPC.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if n >= 5 && buf[0]&0xc0 == 0xc0 {
+				// Reply with QUIC v1 Server Initial Long Header containing serverSCID.
+				resp := make([]byte, 0, 64)
+				resp = append(resp, 0xc0, 0x00, 0x00, 0x00, 0x01)
+				resp = append(resp, 0x08, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x01) // DCID = client SCID
+				resp = append(resp, byte(len(serverSCID)))
+				resp = append(resp, serverSCID...)
+				resp = append(resp, 0x00, 0x10)
+				resp = append(resp, []byte("SERVER-INITIAL-OK")...)
+				_, _ = backendPC.WriteToUDP(resp, addr)
+			} else {
+				reply := append([]byte("HOP-ECHO:"), buf[:n]...)
+				_, _ = backendPC.WriteToUDP(reply, addr)
+			}
+		}
+	}()
+
+	// Reserve two free UDP ports: primaryPort and hopPort.
+	reservePort := func() int {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := pc.LocalAddr().(*net.UDPAddr).Port
+		pc.Close()
+		return p
+	}
+	primaryPort := reservePort()
+	hopPort := reservePort()
+	for hopPort == primaryPort {
+		hopPort = reservePort()
+	}
+
+	st, err := OpenState(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := NewEngine(st, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.Close)
+
+	msg := &pb.ControlMessage{
+		Revision: 1,
+		Node: &pb.NodeConfig{
+			NodeId:                1,
+			Enabled:               true,
+			ListenHost:            "127.0.0.1",
+			DialTimeoutSeconds:    5,
+			IdleTimeoutSeconds:    60,
+			UdpIdleTimeoutSeconds: 30,
+			MaxConnections:        100,
+			TlsInbounds: []*pb.SharedTLSInbound{
+				{
+					Id:                      20,
+					Port:                    int32(primaryPort),
+					QuicHopPorts:            fmt.Sprintf("%d", hopPort),
+					Enabled:                 true,
+					RejectEmptySni:          true,
+					Passthrough:             true,
+					MaxHandshakes:           64,
+					HandshakeTimeoutSeconds: 5,
+				},
+			},
+		},
+		Users: []*pb.UserPolicy{{Id: 1, Enabled: true, QuotaUnlimited: true, QuotaEpoch: 1}},
+		Rules: []*pb.Rule{
+			{Id: 201, UserId: 1, Protocol: "udp", TlsInboundId: 20, SniNames: []string{"updates.cdn-apple.com"}, Targets: []string{backendPC.LocalAddr().String()}, Enabled: true},
+		},
+	}
+	if err := e.Apply(msg); err != nil {
+		t.Fatal(err)
+	}
+	if e.syncError != "" {
+		t.Fatalf("unexpected sync error: %s", e.syncError)
+	}
+
+	buf := make([]byte, 4096)
+
+	// 1. Perform initial QUIC handshake on primaryPort.
+	cli1, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: primaryPort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli1.Close()
+	if _, err := cli1.Write(buildTestQUICInitialForAgent(t, "updates.cdn-apple.com")); err != nil {
+		t.Fatal(err)
+	}
+	_ = cli1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := cli1.Read(buf)
+	if err != nil || !bytes.Contains(buf[:n], []byte("SERVER-INITIAL-OK")) {
+		t.Fatalf("expected SERVER-INITIAL-OK on primaryPort, got err=%v n=%d", err, n)
+	}
+
+	// 2. Simulate Hysteria2 port hopping: open a brand-new local UDP socket (new source port!)
+	// aimed at hopPort, and send a 1-RTT Short Header packet carrying serverSCID as DCID.
+	cliHop, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: hopPort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliHop.Close()
+	shortHdrPkt := make([]byte, 0, 32)
+	shortHdrPkt = append(shortHdrPkt, 0x43) // Short Header (0x40 fixed bit set, 0x80 clear)
+	shortHdrPkt = append(shortHdrPkt, serverSCID...)
+	shortHdrPkt = append(shortHdrPkt, []byte("MIGRATED-1RTT-PAYLOAD")...)
+	if _, err := cliHop.Write(shortHdrPkt); err != nil {
+		t.Fatal(err)
+	}
+	_ = cliHop.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err = cliHop.Read(buf)
+	if err != nil || !bytes.HasPrefix(buf[:n], []byte("HOP-ECHO:")) || !bytes.Contains(buf[:n], []byte("MIGRATED-1RTT-PAYLOAD")) {
+		t.Fatalf("expected seamless migrated echo on hopPort, got err=%v data=%q", err, string(buf[:n]))
+	}
+
+	// 3. Anti-scanning on hopPort: forged 1-RTT packet with unknown DCID, unknown SNI,
+	// and random garbage must all be silently dropped (0 reply).
+	forged1RTT := append([]byte{0x43, 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04}, []byte("forged")...)
+	for _, probe := range [][]byte{
+		forged1RTT,
+		buildTestQUICInitialForAgent(t, "probe.gfw.test"),
+		[]byte("scanner-probe-on-hop-port"),
+	} {
+		probeCli, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: hopPort})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = probeCli.Write(probe)
+		_ = probeCli.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+		n, err := probeCli.Read(buf)
+		probeCli.Close()
+		if err == nil {
+			t.Fatalf("hopPort anti-scanning probe should be silently dropped, got %d bytes", n)
 		}
 	}
 }

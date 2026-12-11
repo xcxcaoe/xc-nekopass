@@ -109,6 +109,7 @@ message SharedTLSInbound {
  string min_tls_version = 12 [deprecated = true];
  // Explicit capability: shared listeners only inspect SNI and replay TLS bytes.
  bool passthrough = 13;
+ string quic_hop_ports = 14;
 }
 message ACMEHTTPEndpoint { int32 port = 1; repeated ACMEChallenge challenges = 2; }
 message TunnelLink {

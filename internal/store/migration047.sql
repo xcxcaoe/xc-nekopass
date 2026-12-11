@@ -1,0 +1,3 @@
+ALTER TABLE node_groups ADD COLUMN IF NOT EXISTS ingress_quic_hop_ports TEXT NOT NULL DEFAULT '';
+
+INSERT INTO schema_version VALUES (47) ON CONFLICT DO NOTHING;

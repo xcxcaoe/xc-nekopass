@@ -1095,7 +1095,8 @@ type SharedTLSInbound struct {
 	// Deprecated: Marked as deprecated in api/control.proto.
 	MinTlsVersion string `protobuf:"bytes,12,opt,name=min_tls_version,json=minTlsVersion,proto3" json:"min_tls_version,omitempty"`
 	// Explicit capability: shared listeners only inspect SNI and replay TLS bytes.
-	Passthrough   bool `protobuf:"varint,13,opt,name=passthrough,proto3" json:"passthrough,omitempty"`
+	Passthrough   bool   `protobuf:"varint,13,opt,name=passthrough,proto3" json:"passthrough,omitempty"`
+	QuicHopPorts  string `protobuf:"bytes,14,opt,name=quic_hop_ports,json=quicHopPorts,proto3" json:"quic_hop_ports,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1222,6 +1223,13 @@ func (x *SharedTLSInbound) GetPassthrough() bool {
 		return x.Passthrough
 	}
 	return false
+}
+
+func (x *SharedTLSInbound) GetQuicHopPorts() string {
+	if x != nil {
+		return x.QuicHopPorts
+	}
+	return ""
 }
 
 type ACMEHTTPEndpoint struct {
@@ -3651,446 +3659,258 @@ func (x *InterfaceTraffic) GetTxBytes() int64 {
 var File_api_control_proto protoreflect.FileDescriptor
 
 const file_api_control_proto_rawDesc = "" +
-	"\n" +
-	"\x11api/control.proto\x12\vnekopass.v1\"\x84\x02\n" +
-	"\x05Usage\x12\x17\n" +
-	"\auser_id\x18\x01 \x01(\x03R\x06userId\x12\x14\n" +
-	"\x05spent\x18\x02 \x01(\x03R\x05spent\x12\x1a\n" +
-	"\breleased\x18\x03 \x01(\x03R\breleased\x12\x18\n" +
-	"\atraffic\x18\x04 \x01(\x03R\atraffic\x12'\n" +
-	"\x0funlimited_spent\x18\x05 \x01(\x03R\x0eunlimitedSpent\x12'\n" +
-	"\x0fquota_unlimited\x18\x06 \x01(\bR\x0equotaUnlimited\x12\x1f\n" +
-	"\vquota_epoch\x18\a \x01(\x03R\n" +
-	"quotaEpoch\x12#\n" +
-	"\rcharged_bytes\x18\b \x01(\x03R\fchargedBytes\">\n" +
-	"\tRuleUsage\x12\x17\n" +
-	"\arule_id\x18\x01 \x01(\x03R\x06ruleId\x12\x18\n" +
-	"\atraffic\x18\x02 \x01(\x03R\atraffic\"\x8b\x06\n" +
-	"\fAgentMessage\x12(\n" +
-	"\x05usage\x18\x01 \x03(\v2\x12.nekopass.v1.UsageR\x05usage\x125\n" +
-	"\n" +
-	"rule_usage\x18\x02 \x03(\v2\x16.nekopass.v1.RuleUsageR\truleUsage\x12#\n" +
-	"\rrequest_users\x18\x03 \x03(\x03R\frequestUsers\x12)\n" +
-	"\x10applied_revision\x18\x04 \x01(\x03R\x0fappliedRevision\x12\x14\n" +
-	"\x05error\x18\x05 \x01(\tR\x05error\x12-\n" +
-	"\x12active_connections\x18\x06 \x01(\x03R\x11activeConnections\x12\x1f\n" +
-	"\vinstance_id\x18\a \x01(\tR\n" +
-	"instanceId\x12(\n" +
-	"\x05probe\x18\b \x01(\v2\x12.nekopass.v1.ProbeR\x05probe\x12)\n" +
-	"\x10protocol_version\x18\t \x01(\x05R\x0fprotocolVersion\x12\x19\n" +
-	"\bacme_ack\x18\n" +
-	" \x01(\x03R\aacmeAck\x128\n" +
-	"\vddns_status\x18\v \x01(\v2\x17.nekopass.v1.DDNSStatusR\n" +
-	"ddnsStatus\x12#\n" +
-	"\ragent_version\x18\f \x01(\tR\fagentVersion\x12>\n" +
-	"\rupdate_status\x18\r \x01(\v2\x19.nekopass.v1.UpdateStatusR\fupdateStatus\x12)\n" +
-	"\x10update_supported\x18\x0e \x01(\bR\x0fupdateSupported\x12#\n" +
-	"\rrestore_state\x18\x0f \x01(\bR\frestoreState\x128\n" +
-	"\tpublic_ip\x18\x10 \x01(\v2\x1b.nekopass.v1.PublicIPStatusR\bpublicIp\x12K\n" +
-	"\x12ip_recovery_status\x18\x11 \x01(\v2\x1d.nekopass.v1.IPRecoveryStatusR\x10ipRecoveryStatus\"[\n" +
-	"\x0ePublicIPStatus\x12\x12\n" +
-	"\x04ipv4\x18\x01 \x01(\tR\x04ipv4\x12\x12\n" +
-	"\x04ipv6\x18\x02 \x01(\tR\x04ipv6\x12!\n" +
-	"\fchecked_unix\x18\x03 \x01(\x03R\vcheckedUnix\"\xf2\x02\n" +
-	"\n" +
-	"UserPolicy\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\x03R\x02id\x12\x18\n" +
-	"\aenabled\x18\x02 \x01(\bR\aenabled\x12!\n" +
-	"\fexpires_unix\x18\x03 \x01(\x03R\vexpiresUnix\x12\x1b\n" +
-	"\tspeed_bps\x18\x04 \x01(\x03R\bspeedBps\x12\x16\n" +
-	"\x06issued\x18\x05 \x01(\x03R\x06issued\x12'\n" +
-	"\x0fmax_connections\x18\x06 \x01(\x03R\x0emaxConnections\x12\x19\n" +
-	"\bip_limit\x18\a \x01(\x05R\aipLimit\x12'\n" +
-	"\x0fquota_unlimited\x18\b \x01(\bR\x0equotaUnlimited\x12\x1f\n" +
-	"\vquota_epoch\x18\t \x01(\x03R\n" +
-	"quotaEpoch\x12/\n" +
-	"\x13metering_configured\x18\n" +
-	" \x01(\bR\x12meteringConfigured\x12#\n" +
-	"\rquota_blocked\x18\v \x01(\bR\fquotaBlocked\"\xc3\v\n" +
-	"\x04Rule\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\x03R\x02id\x12\x17\n" +
-	"\auser_id\x18\x02 \x01(\x03R\x06userId\x12\x1f\n" +
-	"\vlisten_host\x18\x03 \x01(\tR\n" +
-	"listenHost\x12\x1f\n" +
-	"\vlisten_port\x18\x04 \x01(\x05R\n" +
-	"listenPort\x12\x1f\n" +
-	"\vtarget_host\x18\x05 \x01(\tR\n" +
-	"targetHost\x12\x1f\n" +
-	"\vtarget_port\x18\x06 \x01(\x05R\n" +
-	"targetPort\x12\x18\n" +
-	"\aenabled\x18\a \x01(\bR\aenabled\x12\x18\n" +
-	"\atargets\x18\b \x03(\tR\atargets\x12\x18\n" +
-	"\abalance\x18\t \x01(\tR\abalance\x12\x1b\n" +
-	"\tspeed_bps\x18\n" +
-	" \x01(\x03R\bspeedBps\x12\x19\n" +
-	"\bip_limit\x18\v \x01(\x05R\aipLimit\x12)\n" +
-	"\x10connection_limit\x18\f \x01(\x05R\x0fconnectionLimit\x12!\n" +
-	"\fproxy_accept\x18\r \x01(\tR\vproxyAccept\x12\x1d\n" +
-	"\n" +
-	"proxy_send\x18\x0e \x01(\tR\tproxySend\x12.\n" +
-	"\x13proxy_trusted_cidrs\x18\x0f \x03(\tR\x11proxyTrustedCidrs\x12$\n" +
-	"\x0eegress_node_id\x18\x10 \x01(\x03R\fegressNodeId\x12\x1f\n" +
-	"\vtunnel_host\x18\x11 \x01(\tR\n" +
-	"tunnelHost\x12\x1f\n" +
-	"\vtunnel_port\x18\x12 \x01(\x05R\n" +
-	"tunnelPort\x12!\n" +
-	"\ftunnel_token\x18\x13 \x01(\tR\vtunnelToken\x12&\n" +
-	"\x0fingress_node_id\x18\x14 \x01(\x03R\ringressNodeId\x12'\n" +
-	"\x0ftunnel_protocol\x18\x15 \x01(\tR\x0etunnelProtocol\x12.\n" +
-	"\x03tls\x18\x16 \x01(\v2\x1c.nekopass.v1.TLSClientConfigR\x03tls\x12\x1f\n" +
-	"\vquota_epoch\x18\x17 \x01(\x03R\n" +
-	"quotaEpoch\x12\x1a\n" +
-	"\bprotocol\x18\x18 \x01(\tR\bprotocol\x12$\n" +
-	"\x0etls_inbound_id\x18\x19 \x01(\x03R\ftlsInboundId\x12\x1b\n" +
-	"\tsni_names\x18\x1a \x03(\tR\bsniNames\x12\x19\n" +
-	"\btls_alpn\x18\x1b \x03(\tR\atlsAlpn\x12;\n" +
-	"\n" +
-	"origin_tls\x18\x1c \x01(\v2\x1c.nekopass.v1.OriginTLSConfigR\toriginTls\x12&\n" +
-	"\x0fegress_group_id\x18\x1d \x01(\x03R\regressGroupId\x12:\n" +
-	"\fegress_peers\x18\x1e \x03(\v2\x17.nekopass.v1.EgressPeerR\vegressPeers\x12'\n" +
-	"\x0fegress_strategy\x18\x1f \x01(\tR\x0eegressStrategy\x126\n" +
-	"\x17health_interval_seconds\x18  \x01(\x05R\x15healthIntervalSeconds\x12'\n" +
-	"\x0fhealth_failures\x18! \x01(\x05R\x0ehealthFailures\x12)\n" +
-	"\x10health_successes\x18\" \x01(\x05R\x0fhealthSuccesses\x12!\n" +
-	"\ftraffic_rate\x18# \x01(\x03R\vtrafficRate\x12/\n" +
-	"\x13metering_configured\x18$ \x01(\bR\x12meteringConfigured\x121\n" +
-	"\x06random\x18% \x01(\v2\x19.nekopass.v1.RandomConfigR\x06random\x12=\n" +
-	"\n" +
-	"congestion\x18& \x01(\v2\x1d.nekopass.v1.TunnelCongestionR\n" +
-	"congestion\x12(\n" +
-	"\x03mux\x18' \x01(\v2\x16.nekopass.v1.MuxConfigR\x03mux\"\xa0\x03\n" +
-	"\n" +
-	"EgressPeer\x12\x17\n" +
-	"\anode_id\x18\x01 \x01(\x03R\x06nodeId\x12\x12\n" +
-	"\x04host\x18\x02 \x01(\tR\x04host\x12\x12\n" +
-	"\x04port\x18\x03 \x01(\x05R\x04port\x12\x14\n" +
-	"\x05token\x18\x04 \x01(\tR\x05token\x12\x1a\n" +
-	"\bprotocol\x18\x05 \x01(\tR\bprotocol\x12.\n" +
-	"\x03tls\x18\x06 \x01(\v2\x1c.nekopass.v1.TLSClientConfigR\x03tls\x12\x16\n" +
-	"\x06weight\x18\a \x01(\x05R\x06weight\x12\x18\n" +
-	"\astandby\x18\b \x01(\bR\astandby\x12!\n" +
-	"\ftraffic_rate\x18\t \x01(\x03R\vtrafficRate\x121\n" +
-	"\x06random\x18\n" +
-	" \x01(\v2\x19.nekopass.v1.RandomConfigR\x06random\x12=\n" +
-	"\n" +
-	"congestion\x18\v \x01(\v2\x1d.nekopass.v1.TunnelCongestionR\n" +
-	"congestion\x12(\n" +
-	"\x03mux\x18\f \x01(\v2\x16.nekopass.v1.MuxConfigR\x03mux\"y\n" +
-	"\x0fOriginTLSConfig\x12\x18\n" +
-	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x1f\n" +
-	"\vserver_name\x18\x02 \x01(\tR\n" +
-	"serverName\x12\x17\n" +
-	"\aroot_ca\x18\x03 \x01(\tR\x06rootCa\x12\x12\n" +
-	"\x04alpn\x18\x04 \x03(\tR\x04alpn\"\xe2\x03\n" +
-	"\x10SharedTLSInbound\x12\x0e\n" +
-	"\x02id\x18\x01 \x01(\x03R\x02id\x12\x12\n" +
-	"\x04port\x18\x02 \x01(\x05R\x04port\x12\x18\n" +
-	"\aenabled\x18\x03 \x01(\bR\aenabled\x12$\n" +
-	"\vcertificate\x18\x04 \x01(\tB\x02\x18\x01R\vcertificate\x12#\n" +
-	"\vprivate_key\x18\x05 \x01(\tB\x02\x18\x01R\n" +
-	"privateKey\x12\x1f\n" +
-	"\vallowed_sni\x18\x06 \x03(\tR\n" +
-	"allowedSni\x12(\n" +
-	"\x10reject_empty_sni\x18\a \x01(\bR\x0erejectEmptySni\x12&\n" +
-	"\x0fdefault_rule_id\x18\b \x01(\x03R\rdefaultRuleId\x12!\n" +
-	"\fproxy_accept\x18\t \x01(\tR\vproxyAccept\x12%\n" +
-	"\x0emax_handshakes\x18\n" +
-	" \x01(\x05R\rmaxHandshakes\x12:\n" +
-	"\x19handshake_timeout_seconds\x18\v \x01(\x05R\x17handshakeTimeoutSeconds\x12*\n" +
-	"\x0fmin_tls_version\x18\f \x01(\tB\x02\x18\x01R\rminTlsVersion\x12 \n" +
-	"\vpassthrough\x18\r \x01(\bR\vpassthrough\"b\n" +
-	"\x10ACMEHTTPEndpoint\x12\x12\n" +
-	"\x04port\x18\x01 \x01(\x05R\x04port\x12:\n" +
-	"\n" +
-	"challenges\x18\x02 \x03(\v2\x1a.nekopass.v1.ACMEChallengeR\n" +
-	"challenges\"\x89\x01\n" +
-	"\n" +
-	"TunnelLink\x12&\n" +
-	"\x0fingress_node_id\x18\x01 \x01(\x03R\ringressNodeId\x12\x14\n" +
-	"\x05token\x18\x02 \x01(\tR\x05token\x12=\n" +
-	"\n" +
-	"congestion\x18\x03 \x01(\v2\x1d.nekopass.v1.TunnelCongestionR\n" +
-	"congestion\"f\n" +
-	"\x10TunnelCongestion\x12\x16\n" +
-	"\x06brutal\x18\x01 \x01(\bR\x06brutal\x12\x19\n" +
-	"\bsend_bps\x18\x02 \x01(\x04R\asendBps\x12\x1f\n" +
-	"\vreceive_bps\x18\x03 \x01(\x04R\n" +
-	"receiveBps\"\xa1\x01\n" +
-	"\tMuxConfig\x12\x18\n" +
-	"\aenabled\x18\x01 \x01(\bR\aenabled\x12'\n" +
-	"\x0fmax_connections\x18\x02 \x01(\x05R\x0emaxConnections\x12\x1f\n" +
-	"\vmax_streams\x18\x03 \x01(\x05R\n" +
-	"maxStreams\x120\n" +
-	"\x14idle_timeout_seconds\x18\x04 \x01(\x05R\x12idleTimeoutSeconds\"\xe0\x01\n" +
-	"\n" +
-	"EgressRule\x12\x17\n" +
-	"\arule_id\x18\x01 \x01(\x03R\x06ruleId\x12&\n" +
-	"\x0fingress_node_id\x18\x02 \x01(\x03R\ringressNodeId\x12\x18\n" +
-	"\atargets\x18\x03 \x03(\tR\atargets\x12\x17\n" +
-	"\auser_id\x18\x04 \x01(\x03R\x06userId\x12\x1f\n" +
-	"\vquota_epoch\x18\x05 \x01(\x03R\n" +
-	"quotaEpoch\x12!\n" +
-	"\fexpires_unix\x18\x06 \x01(\x03R\vexpiresUnix\x12\x1a\n" +
-	"\bprotocol\x18\a \x01(\tR\bprotocol\"\x8b\x04\n" +
-	"\x0eControlMessage\x12\x1a\n" +
-	"\brevision\x18\x01 \x01(\x03R\brevision\x12-\n" +
-	"\x05users\x18\x02 \x03(\v2\x17.nekopass.v1.UserPolicyR\x05users\x12'\n" +
-	"\x05rules\x18\x03 \x03(\v2\x11.nekopass.v1.RuleR\x05rules\x12+\n" +
-	"\x04node\x18\x04 \x01(\v2\x17.nekopass.v1.NodeConfigR\x04node\x12A\n" +
-	"\x12acknowledged_usage\x18\x05 \x03(\v2\x12.nekopass.v1.UsageR\x11acknowledgedUsage\x12:\n" +
-	"\ftunnel_links\x18\x06 \x03(\v2\x17.nekopass.v1.TunnelLinkR\vtunnelLinks\x12:\n" +
-	"\fegress_rules\x18\a \x03(\v2\x17.nekopass.v1.EgressRuleR\vegressRules\x122\n" +
-	"\x06update\x18\b \x01(\v2\x1a.nekopass.v1.UpdateRequestR\x06update\x12)\n" +
-	"\x10control_endpoint\x18\t \x01(\tR\x0fcontrolEndpoint\x12>\n" +
-	"\rstate_restore\x18\n" +
-	" \x01(\v2\x19.nekopass.v1.StateRestoreR\fstateRestore\"\xb0\x02\n" +
-	"\x11UserStateBaseline\x12\x17\n" +
-	"\auser_id\x18\x01 \x01(\x03R\x06userId\x12\x1f\n" +
-	"\vquota_epoch\x18\x02 \x01(\x03R\n" +
-	"quotaEpoch\x12\x16\n" +
-	"\x06issued\x18\x03 \x01(\x03R\x06issued\x12\x14\n" +
-	"\x05spent\x18\x04 \x01(\x03R\x05spent\x12\x1a\n" +
-	"\breleased\x18\x05 \x01(\x03R\breleased\x12\x18\n" +
-	"\atraffic\x18\x06 \x01(\x03R\atraffic\x12'\n" +
-	"\x0funlimited_spent\x18\a \x01(\x03R\x0eunlimitedSpent\x12#\n" +
-	"\rcharged_bytes\x18\b \x01(\x03R\fchargedBytes\x12/\n" +
-	"\x13metering_configured\x18\t \x01(\bR\x12meteringConfigured\"\x93\x01\n" +
-	"\fStateRestore\x12\x1f\n" +
-	"\vinstance_id\x18\x01 \x01(\tR\n" +
-	"instanceId\x124\n" +
-	"\x05users\x18\x02 \x03(\v2\x1e.nekopass.v1.UserStateBaselineR\x05users\x12,\n" +
-	"\x05rules\x18\x03 \x03(\v2\x16.nekopass.v1.RuleUsageR\x05rules\"I\n" +
-	"\rUpdateRequest\x12\x1e\n" +
-	"\n" +
-	"generation\x18\x01 \x01(\x03R\n" +
-	"generation\x12\x18\n" +
-	"\aversion\x18\x02 \x01(\tR\aversion\"t\n" +
-	"\fUpdateStatus\x12\x1e\n" +
-	"\n" +
-	"generation\x18\x01 \x01(\x03R\n" +
-	"generation\x12\x18\n" +
-	"\aversion\x18\x02 \x01(\tR\aversion\x12\x14\n" +
-	"\x05state\x18\x03 \x01(\tR\x05state\x12\x14\n" +
-	"\x05error\x18\x04 \x01(\tR\x05error\"\xda\v\n" +
-	"\n" +
-	"NodeConfig\x12\x18\n" +
-	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x1f\n" +
-	"\vlisten_host\x18\x02 \x01(\tR\n" +
-	"listenHost\x12\x19\n" +
-	"\bport_min\x18\x03 \x01(\x05R\aportMin\x12\x19\n" +
-	"\bport_max\x18\x04 \x01(\x05R\aportMax\x12'\n" +
-	"\x0fmax_connections\x18\x05 \x01(\x03R\x0emaxConnections\x120\n" +
-	"\x14dial_timeout_seconds\x18\x06 \x01(\x05R\x12dialTimeoutSeconds\x120\n" +
-	"\x14idle_timeout_seconds\x18\a \x01(\x05R\x12idleTimeoutSeconds\x124\n" +
-	"\x16probe_interval_seconds\x18\b \x01(\x05R\x14probeIntervalSeconds\x12\x1b\n" +
-	"\tdisk_path\x18\t \x01(\tR\bdiskPath\x12-\n" +
-	"\x12network_interfaces\x18\n" +
-	" \x03(\tR\x11networkInterfaces\x12.\n" +
-	"\x13tunnel_exit_enabled\x18\v \x01(\bR\x11tunnelExitEnabled\x12,\n" +
-	"\x12tunnel_listen_host\x18\f \x01(\tR\x10tunnelListenHost\x12,\n" +
-	"\x12tunnel_listen_port\x18\r \x01(\x05R\x10tunnelListenPort\x12\x17\n" +
-	"\anode_id\x18\x0e \x01(\x03R\x06nodeId\x12'\n" +
-	"\x0ftunnel_protocol\x18\x0f \x01(\tR\x0etunnelProtocol\x12.\n" +
-	"\x03tls\x18\x10 \x01(\v2\x1c.nekopass.v1.TLSServerConfigR\x03tls\x12+\n" +
-	"\x04ddns\x18\x11 \x01(\v2\x17.nekopass.v1.DDNSConfigR\x04ddns\x12.\n" +
-	"\x13proxy_trusted_cidrs\x18\x12 \x03(\tR\x11proxyTrustedCidrs\x12*\n" +
-	"\x11target_deny_cidrs\x18\x13 \x03(\tR\x0ftargetDenyCidrs\x12/\n" +
-	"\x13security_configured\x18\x14 \x01(\bR\x12securityConfigured\x127\n" +
-	"\x18udp_idle_timeout_seconds\x18\x15 \x01(\x05R\x15udpIdleTimeoutSeconds\x12(\n" +
-	"\x10report_public_ip\x18\x16 \x01(\bR\x0ereportPublicIp\x12>\n" +
-	"\vip_recovery\x18\x17 \x01(\v2\x1d.nekopass.v1.IPRecoveryConfigR\n" +
-	"ipRecovery\x12@\n" +
-	"\ftls_inbounds\x18\x18 \x03(\v2\x1d.nekopass.v1.SharedTLSInboundR\vtlsInbounds\x12(\n" +
-	"\x10tls_inbound_only\x18\x19 \x01(\bR\x0etlsInboundOnly\x12:\n" +
-	"\tacme_http\x18\x1a \x03(\v2\x1d.nekopass.v1.ACMEHTTPEndpointR\bacmeHttp\x121\n" +
-	"\x06random\x18\x1b \x01(\v2\x19.nekopass.v1.RandomConfigR\x06random\x12(\n" +
-	"\x10bandwidth_up_bps\x18\x1c \x01(\x04R\x0ebandwidthUpBps\x12,\n" +
-	"\x12bandwidth_down_bps\x18\x1d \x01(\x04R\x10bandwidthDownBps\x12%\n" +
-	"\x0ebrutal_enabled\x18\x1e \x01(\bR\rbrutalEnabled\x129\n" +
-	"\x19client_tcp_brutal_enabled\x18\x1f \x01(\bR\x16clientTcpBrutalEnabled\x12(\n" +
-	"\x03mux\x18  \x01(\v2\x16.nekopass.v1.MuxConfigR\x03mux\x122\n" +
-	"\x15proxy_nyanpass_compat\x18! \x01(\bR\x13proxyNyanpassCompat\"\x98\x04\n" +
-	"\x10IPRecoveryConfig\x12\x18\n" +
-	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x1e\n" +
-	"\n" +
-	"generation\x18\x02 \x01(\x03R\n" +
-	"generation\x12\x1b\n" +
-	"\ttarget_ip\x18\x03 \x01(\tR\btargetIp\x12+\n" +
-	"\x11failure_threshold\x18\x04 \x01(\x05R\x10failureThreshold\x12)\n" +
-	"\x10cooldown_seconds\x18\x05 \x01(\x05R\x0fcooldownSeconds\x12#\n" +
-	"\rinstance_type\x18\x06 \x01(\tR\finstanceType\x12\x1d\n" +
-	"\n" +
-	"auth_token\x18\a \x01(\tR\tauthToken\x12*\n" +
-	"\x11share_group_token\x18\b \x01(\tR\x0fshareGroupToken\x12\x1d\n" +
-	"\n" +
-	"account_id\x18\t \x01(\tR\taccountId\x12\x1f\n" +
-	"\vregion_name\x18\n" +
-	" \x01(\tR\n" +
-	"regionName\x12\x1f\n" +
-	"\vinstance_id\x18\v \x01(\tR\n" +
-	"instanceId\x12\x1b\n" +
-	"\tstatic_ip\x18\f \x01(\bR\bstaticIp\x12%\n" +
-	"\x0ereset_sequence\x18\r \x01(\x03R\rresetSequence\x12!\n" +
-	"\fbinding_mode\x18\x0e \x01(\tR\vbindingMode\x12\x1d\n" +
-	"\n" +
-	"profile_id\x18\x0f \x01(\tR\tprofileId\"\xd2\x03\n" +
-	"\x10IPRecoveryStatus\x12\x1e\n" +
-	"\n" +
-	"generation\x18\x01 \x01(\x03R\n" +
-	"generation\x12\x14\n" +
-	"\x05state\x18\x02 \x01(\tR\x05state\x12\x1a\n" +
-	"\bfailures\x18\x03 \x01(\x05R\bfailures\x12\x1c\n" +
-	"\treachable\x18\x04 \x01(\bR\treachable\x12!\n" +
-	"\fchecked_unix\x18\x05 \x01(\x03R\vcheckedUnix\x12*\n" +
-	"\x11last_attempt_unix\x18\x06 \x01(\x03R\x0flastAttemptUnix\x12*\n" +
-	"\x11last_changed_unix\x18\a \x01(\x03R\x0flastChangedUnix\x12.\n" +
-	"\x13cooldown_until_unix\x18\b \x01(\x03R\x11cooldownUntilUnix\x12\x15\n" +
-	"\x06old_ip\x18\t \x01(\tR\x05oldIp\x12\x15\n" +
-	"\x06new_ip\x18\n" +
-	" \x01(\tR\x05newIp\x12\x14\n" +
-	"\x05error\x18\v \x01(\tR\x05error\x12\x1f\n" +
-	"\vinstance_id\x18\f \x01(\tR\n" +
-	"instanceId\x12\x1d\n" +
-	"\n" +
-	"account_id\x18\r \x01(\tR\taccountId\x12\x1f\n" +
-	"\vregion_name\x18\x0e \x01(\tR\n" +
-	"regionName\"\x98\x03\n" +
-	"\n" +
-	"DDNSConfig\x12\x18\n" +
-	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x1e\n" +
-	"\n" +
-	"generation\x18\x02 \x01(\x03R\n" +
-	"generation\x12\x1a\n" +
-	"\bprovider\x18\x03 \x01(\tR\bprovider\x12\x1f\n" +
-	"\vrecord_name\x18\x04 \x01(\tR\n" +
-	"recordName\x12\x17\n" +
-	"\azone_id\x18\x05 \x01(\tR\x06zoneId\x12\x14\n" +
-	"\x05token\x18\x06 \x01(\tR\x05token\x12\x12\n" +
-	"\x04ipv4\x18\a \x01(\bR\x04ipv4\x12\x12\n" +
-	"\x04ipv6\x18\b \x01(\bR\x04ipv6\x12)\n" +
-	"\x10interval_seconds\x18\t \x01(\x05R\x0fintervalSeconds\x12\x10\n" +
-	"\x03ttl\x18\n" +
-	" \x01(\x05R\x03ttl\x12\x19\n" +
-	"\bipv4_url\x18\v \x01(\tR\aipv4Url\x12\x19\n" +
-	"\bipv6_url\x18\f \x01(\tR\aipv6Url\x12\x1b\n" +
-	"\tip_source\x18\r \x01(\tR\bipSource\x12,\n" +
-	"\x12ignore_private_ips\x18\x0e \x01(\bR\x10ignorePrivateIps\"\x90\x02\n" +
-	"\n" +
-	"DDNSStatus\x12\x1e\n" +
-	"\n" +
-	"generation\x18\x01 \x01(\x03R\n" +
-	"generation\x12\x14\n" +
-	"\x05state\x18\x02 \x01(\tR\x05state\x12\x12\n" +
-	"\x04ipv4\x18\x03 \x01(\tR\x04ipv4\x12\x12\n" +
-	"\x04ipv6\x18\x04 \x01(\tR\x04ipv6\x12!\n" +
-	"\fchecked_unix\x18\x05 \x01(\x03R\vcheckedUnix\x12!\n" +
-	"\fupdated_unix\x18\x06 \x01(\x03R\vupdatedUnix\x12\x14\n" +
-	"\x05error\x18\a \x01(\tR\x05error\x12#\n" +
-	"\robserved_ipv4\x18\b \x01(\tR\fobservedIpv4\x12#\n" +
-	"\robserved_ipv6\x18\t \x01(\tR\fobservedIpv6\"8\n" +
-	"\fRandomConfig\x12\x16\n" +
-	"\x06cipher\x18\x01 \x01(\tR\x06cipher\x12\x10\n" +
-	"\x03key\x18\x02 \x01(\tR\x03key\"\x99\x01\n" +
-	"\x11QUICPaddingConfig\x12\x18\n" +
-	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x1f\n" +
-	"\vmax_padding\x18\x02 \x01(\x05R\n" +
-	"maxPadding\x12\x1f\n" +
-	"\vburst_bytes\x18\x03 \x01(\x05R\n" +
-	"burstBytes\x12(\n" +
-	"\x10bytes_per_second\x18\x04 \x01(\x05R\x0ebytesPerSecond\"\xa1\x04\n" +
-	"\x0fTLSClientConfig\x12\x1f\n" +
-	"\vserver_name\x18\x01 \x01(\tR\n" +
-	"serverName\x12 \n" +
-	"\vfingerprint\x18\x02 \x01(\tR\vfingerprint\x12\x17\n" +
-	"\aroot_ca\x18\x03 \x01(\tR\x06rootCa\x12\x12\n" +
-	"\x04path\x18\x04 \x01(\tR\x04path\x12\x1b\n" +
-	"\tpool_size\x18\x05 \x01(\x05R\bpoolSize\x12*\n" +
-	"\x11stream_window_mib\x18\x06 \x01(\x05R\x0fstreamWindowMib\x122\n" +
-	"\x15connection_window_mib\x18\a \x01(\x05R\x13connectionWindowMib\x12\x12\n" +
-	"\x04host\x18\b \x01(\tR\x04host\x124\n" +
-	"\x16require_response_proof\x18\t \x01(\bR\x14requireResponseProof\x12#\n" +
-	"\rsequence_auth\x18\n" +
-	" \x01(\bR\fsequenceAuth\x12'\n" +
-	"\x0fpadding_enabled\x18\v \x01(\bR\x0epaddingEnabled\x12%\n" +
-	"\x0epadding_scheme\x18\f \x03(\tR\rpaddingScheme\x12\x1f\n" +
-	"\vmax_streams\x18\r \x01(\x05R\n" +
-	"maxStreams\x12A\n" +
-	"\fquic_padding\x18\x0e \x01(\v2\x1e.nekopass.v1.QUICPaddingConfigR\vquicPadding\"\xf7\x04\n" +
-	"\x0fTLSServerConfig\x12\x1f\n" +
-	"\vserver_name\x18\x01 \x01(\tR\n" +
-	"serverName\x12 \n" +
-	"\vcertificate\x18\x02 \x01(\tR\vcertificate\x12\x1f\n" +
-	"\vprivate_key\x18\x03 \x01(\tR\n" +
-	"privateKey\x12\x12\n" +
-	"\x04path\x18\x04 \x01(\tR\x04path\x12*\n" +
-	"\x11stream_window_mib\x18\x05 \x01(\x05R\x0fstreamWindowMib\x122\n" +
-	"\x15connection_window_mib\x18\x06 \x01(\x05R\x13connectionWindowMib\x12\x1f\n" +
-	"\vmax_streams\x18\a \x01(\x05R\n" +
-	"maxStreams\x12%\n" +
-	"\x0echallenge_port\x18\b \x01(\x05R\rchallengePort\x12:\n" +
-	"\n" +
-	"challenges\x18\t \x03(\v2\x1a.nekopass.v1.ACMEChallengeR\n" +
-	"challenges\x12\x1d\n" +
-	"\n" +
-	"site_title\x18\n" +
-	" \x01(\tR\tsiteTitle\x12\x12\n" +
-	"\x04host\x18\v \x01(\tR\x04host\x12!\n" +
-	"\ffallback_url\x18\f \x01(\tR\vfallbackUrl\x12'\n" +
-	"\x0fpadding_enabled\x18\r \x01(\bR\x0epaddingEnabled\x12%\n" +
-	"\x0epadding_scheme\x18\x0e \x03(\tR\rpaddingScheme\x12\x1f\n" +
-	"\vpublic_port\x18\x0f \x01(\x05R\n" +
-	"publicPort\x12A\n" +
-	"\fquic_padding\x18\x10 \x01(\v2\x1e.nekopass.v1.QUICPaddingConfigR\vquicPadding\"\xa9\x01\n" +
-	"\rACMEChallenge\x12\x16\n" +
-	"\x06domain\x18\x01 \x01(\tR\x06domain\x12\x14\n" +
-	"\x05token\x18\x02 \x01(\tR\x05token\x12+\n" +
-	"\x11key_authorization\x18\x03 \x01(\tR\x10keyAuthorization\x12\x1a\n" +
-	"\brevision\x18\x04 \x01(\x03R\brevision\x12!\n" +
-	"\fexpires_unix\x18\x05 \x01(\x03R\vexpiresUnix\"\xf9\a\n" +
-	"\x05Probe\x12\x1d\n" +
-	"\n" +
-	"sampled_at\x18\x01 \x01(\x03R\tsampledAt\x12\x1f\n" +
-	"\vcpu_percent\x18\x02 \x01(\x01R\n" +
-	"cpuPercent\x12!\n" +
-	"\fmemory_total\x18\x03 \x01(\x03R\vmemoryTotal\x12\x1f\n" +
-	"\vmemory_used\x18\x04 \x01(\x03R\n" +
-	"memoryUsed\x12\x1d\n" +
-	"\n" +
-	"disk_total\x18\x05 \x01(\x03R\tdiskTotal\x12\x1b\n" +
-	"\tdisk_used\x18\x06 \x01(\x03R\bdiskUsed\x12\x17\n" +
-	"\arx_mbps\x18\a \x01(\x01R\x06rxMbps\x12\x17\n" +
-	"\atx_mbps\x18\b \x01(\x01R\x06txMbps\x12'\n" +
-	"\x0ftcp_connections\x18\t \x01(\x03R\x0etcpConnections\x12\x1f\n" +
-	"\vudp_sockets\x18\n" +
-	" \x01(\x03R\n" +
-	"udpSockets\x12\x14\n" +
-	"\x05load1\x18\v \x01(\x01R\x05load1\x12\x14\n" +
-	"\x05load5\x18\f \x01(\x01R\x05load5\x12\x16\n" +
-	"\x06load15\x18\r \x01(\x01R\x06load15\x12\x1b\n" +
-	"\tcpu_ready\x18\x0e \x01(\bR\bcpuReady\x12!\n" +
-	"\fmemory_ready\x18\x0f \x01(\bR\vmemoryReady\x12\x1d\n" +
-	"\n" +
-	"disk_ready\x18\x10 \x01(\bR\tdiskReady\x12#\n" +
-	"\rnetwork_ready\x18\x11 \x01(\bR\fnetworkReady\x12+\n" +
-	"\x11connections_ready\x18\x12 \x01(\bR\x10connectionsReady\x12\x1d\n" +
-	"\n" +
-	"load_ready\x18\x13 \x01(\bR\tloadReady\x12%\n" +
-	"\x0euptime_seconds\x18\x14 \x01(\x03R\ruptimeSeconds\x12!\n" +
-	"\fuptime_ready\x18\x15 \x01(\bR\vuptimeReady\x12:\n" +
-	"\x1adisk_read_bytes_per_second\x18\x16 \x01(\x01R\x16diskReadBytesPerSecond\x12<\n" +
-	"\x1bdisk_write_bytes_per_second\x18\x17 \x01(\x01R\x17diskWriteBytesPerSecond\x12\"\n" +
-	"\rdisk_io_ready\x18\x18 \x01(\bR\vdiskIoReady\x12\x1f\n" +
-	"\vdisk_device\x18\x19 \x01(\tR\n" +
-	"diskDevice\x12\x17\n" +
-	"\aboot_id\x18\x1a \x01(\tR\x06bootId\x12H\n" +
-	"\x10network_counters\x18\x1b \x03(\v2\x1d.nekopass.v1.InterfaceTrafficR\x0fnetworkCounters\x124\n" +
-	"\x16network_counters_ready\x18\x1c \x01(\bR\x14networkCountersReady\"\\\n" +
-	"\x10InterfaceTraffic\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\x12\x19\n" +
-	"\brx_bytes\x18\x02 \x01(\x03R\arxBytes\x12\x19\n" +
-	"\btx_bytes\x18\x03 \x01(\x03R\atxBytes2P\n" +
-	"\aControl\x12E\n" +
-	"\aConnect\x12\x19.nekopass.v1.AgentMessage\x1a\x1b.nekopass.v1.ControlMessage(\x010\x01B0Z.github.com/nekopass/nekopass/internal/protocolb\x06proto3"
+	"\n\x11api/control.proto\x12\x0bnekopass.v1\"\x84\x02\n\x05Usage\x12\x17\n\x07us" +
+	"er_id\x18\x01 \x01(\x03R\x06userId\x12\x14\n\x05spent\x18\x02 \x01(\x03R\x05spent\x12\x1a\n\x08rel" +
+	"eased\x18\x03 \x01(\x03R\x08released\x12\x18\n\x07traffic\x18\x04 \x01(\x03R\x07traffic\x12" +
+	"'\n\x0funlimited_spent\x18\x05 \x01(\x03R\x0eunlimitedSpent\x12'\n\x0fquot" +
+	"a_unlimited\x18\x06 \x01(\x08R\x0equotaUnlimited\x12\x1f\n\x0bquota_epoch" +
+	"\x18\x07 \x01(\x03R\nquotaEpoch\x12#\n\rcharged_bytes\x18\x08 \x01(\x03R\x0ccharg" +
+	"edBytes\">\n\tRuleUsage\x12\x17\n\x07rule_id\x18\x01 \x01(\x03R\x06ruleId\x12\x18\n" +
+	"\x07traffic\x18\x02 \x01(\x03R\x07traffic\"\x8b\x06\n\x0cAgentMessage\x12(\n\x05usag" +
+	"e\x18\x01 \x03(\x0b2\x12.nekopass.v1.UsageR\x05usage\x125\n\nrule_usage" +
+	"\x18\x02 \x03(\x0b2\x16.nekopass.v1.RuleUsageR\truleUsage\x12#\n\rreq" +
+	"uest_users\x18\x03 \x03(\x03R\x0crequestUsers\x12)\n\x10applied_revisi" +
+	"on\x18\x04 \x01(\x03R\x0fappliedRevision\x12\x14\n\x05error\x18\x05 \x01(\tR\x05error\x12" +
+	"-\n\x12active_connections\x18\x06 \x01(\x03R\x11activeConnections\x12\x1f" +
+	"\n\x0binstance_id\x18\x07 \x01(\tR\ninstanceId\x12(\n\x05probe\x18\x08 \x01(\x0b2\x12" +
+	".nekopass.v1.ProbeR\x05probe\x12)\n\x10protocol_version\x18\t " +
+	"\x01(\x05R\x0fprotocolVersion\x12\x19\n\x08acme_ack\x18\n \x01(\x03R\x07acmeAck\x12" +
+	"8\n\x0bddns_status\x18\x0b \x01(\x0b2\x17.nekopass.v1.DDNSStatusR\nd" +
+	"dnsStatus\x12#\n\ragent_version\x18\x0c \x01(\tR\x0cagentVersion\x12>" +
+	"\n\rupdate_status\x18\r \x01(\x0b2\x19.nekopass.v1.UpdateStatus" +
+	"R\x0cupdateStatus\x12)\n\x10update_supported\x18\x0e \x01(\x08R\x0fupdate" +
+	"Supported\x12#\n\rrestore_state\x18\x0f \x01(\x08R\x0crestoreState\x128" +
+	"\n\tpublic_ip\x18\x10 \x01(\x0b2\x1b.nekopass.v1.PublicIPStatusR\x08" +
+	"publicIp\x12K\n\x12ip_recovery_status\x18\x11 \x01(\x0b2\x1d.nekopass." +
+	"v1.IPRecoveryStatusR\x10ipRecoveryStatus\"[\n\x0ePublicI" +
+	"PStatus\x12\x12\n\x04ipv4\x18\x01 \x01(\tR\x04ipv4\x12\x12\n\x04ipv6\x18\x02 \x01(\tR\x04ipv6\x12" +
+	"!\n\x0cchecked_unix\x18\x03 \x01(\x03R\x0bcheckedUnix\"\xf2\x02\n\nUserPolic" +
+	"y\x12\x0e\n\x02id\x18\x01 \x01(\x03R\x02id\x12\x18\n\x07enabled\x18\x02 \x01(\x08R\x07enabled\x12!\n\x0ce" +
+	"xpires_unix\x18\x03 \x01(\x03R\x0bexpiresUnix\x12\x1b\n\tspeed_bps\x18\x04 \x01(" +
+	"\x03R\x08speedBps\x12\x16\n\x06issued\x18\x05 \x01(\x03R\x06issued\x12'\n\x0fmax_conne" +
+	"ctions\x18\x06 \x01(\x03R\x0emaxConnections\x12\x19\n\x08ip_limit\x18\x07 \x01(\x05R\x07" +
+	"ipLimit\x12'\n\x0fquota_unlimited\x18\x08 \x01(\x08R\x0equotaUnlimited" +
+	"\x12\x1f\n\x0bquota_epoch\x18\t \x01(\x03R\nquotaEpoch\x12/\n\x13metering_co" +
+	"nfigured\x18\n \x01(\x08R\x12meteringConfigured\x12#\n\rquota_bloc" +
+	"ked\x18\x0b \x01(\x08R\x0cquotaBlocked\"\xc3\x0b\n\x04Rule\x12\x0e\n\x02id\x18\x01 \x01(\x03R\x02id" +
+	"\x12\x17\n\x07user_id\x18\x02 \x01(\x03R\x06userId\x12\x1f\n\x0blisten_host\x18\x03 \x01(\tR\n" +
+	"listenHost\x12\x1f\n\x0blisten_port\x18\x04 \x01(\x05R\nlistenPort\x12\x1f\n\x0bt" +
+	"arget_host\x18\x05 \x01(\tR\ntargetHost\x12\x1f\n\x0btarget_port\x18\x06 \x01(" +
+	"\x05R\ntargetPort\x12\x18\n\x07enabled\x18\x07 \x01(\x08R\x07enabled\x12\x18\n\x07targe" +
+	"ts\x18\x08 \x03(\tR\x07targets\x12\x18\n\x07balance\x18\t \x01(\tR\x07balance\x12\x1b\n\ts" +
+	"peed_bps\x18\n \x01(\x03R\x08speedBps\x12\x19\n\x08ip_limit\x18\x0b \x01(\x05R\x07ipLi" +
+	"mit\x12)\n\x10connection_limit\x18\x0c \x01(\x05R\x0fconnectionLimit\x12!" +
+	"\n\x0cproxy_accept\x18\r \x01(\tR\x0bproxyAccept\x12\x1d\n\nproxy_send\x18" +
+	"\x0e \x01(\tR\tproxySend\x12.\n\x13proxy_trusted_cidrs\x18\x0f \x03(\tR\x11p" +
+	"roxyTrustedCidrs\x12$\n\x0eegress_node_id\x18\x10 \x01(\x03R\x0cegress" +
+	"NodeId\x12\x1f\n\x0btunnel_host\x18\x11 \x01(\tR\ntunnelHost\x12\x1f\n\x0btunne" +
+	"l_port\x18\x12 \x01(\x05R\ntunnelPort\x12!\n\x0ctunnel_token\x18\x13 \x01(\tR\x0b" +
+	"tunnelToken\x12&\n\x0fingress_node_id\x18\x14 \x01(\x03R\ringressNod" +
+	"eId\x12'\n\x0ftunnel_protocol\x18\x15 \x01(\tR\x0etunnelProtocol\x12.\n\x03" +
+	"tls\x18\x16 \x01(\x0b2\x1c.nekopass.v1.TLSClientConfigR\x03tls\x12\x1f\n\x0b" +
+	"quota_epoch\x18\x17 \x01(\x03R\nquotaEpoch\x12\x1a\n\x08protocol\x18\x18 \x01(\tR" +
+	"\x08protocol\x12$\n\x0etls_inbound_id\x18\x19 \x01(\x03R\x0ctlsInboundId\x12" +
+	"\x1b\n\tsni_names\x18\x1a \x03(\tR\x08sniNames\x12\x19\n\x08tls_alpn\x18\x1b \x03(\tR\x07" +
+	"tlsAlpn\x12;\n\norigin_tls\x18\x1c \x01(\x0b2\x1c.nekopass.v1.Origin" +
+	"TLSConfigR\toriginTls\x12&\n\x0fegress_group_id\x18\x1d \x01(\x03R\re" +
+	"gressGroupId\x12:\n\x0cegress_peers\x18\x1e \x03(\x0b2\x17.nekopass.v1" +
+	".EgressPeerR\x0begressPeers\x12'\n\x0fegress_strategy\x18\x1f \x01(" +
+	"\tR\x0eegressStrategy\x126\n\x17health_interval_seconds\x18  \x01" +
+	"(\x05R\x15healthIntervalSeconds\x12'\n\x0fhealth_failures\x18! \x01" +
+	"(\x05R\x0ehealthFailures\x12)\n\x10health_successes\x18\" \x01(\x05R\x0fhe" +
+	"althSuccesses\x12!\n\x0ctraffic_rate\x18# \x01(\x03R\x0btrafficRate" +
+	"\x12/\n\x13metering_configured\x18$ \x01(\x08R\x12meteringConfigure" +
+	"d\x121\n\x06random\x18% \x01(\x0b2\x19.nekopass.v1.RandomConfigR\x06ra" +
+	"ndom\x12=\n\ncongestion\x18& \x01(\x0b2\x1d.nekopass.v1.TunnelCon" +
+	"gestionR\ncongestion\x12(\n\x03mux\x18' \x01(\x0b2\x16.nekopass.v1.M" +
+	"uxConfigR\x03mux\"\xa0\x03\n\nEgressPeer\x12\x17\n\x07node_id\x18\x01 \x01(\x03R\x06n" +
+	"odeId\x12\x12\n\x04host\x18\x02 \x01(\tR\x04host\x12\x12\n\x04port\x18\x03 \x01(\x05R\x04port\x12\x14\n" +
+	"\x05token\x18\x04 \x01(\tR\x05token\x12\x1a\n\x08protocol\x18\x05 \x01(\tR\x08protocol\x12" +
+	".\n\x03tls\x18\x06 \x01(\x0b2\x1c.nekopass.v1.TLSClientConfigR\x03tls\x12" +
+	"\x16\n\x06weight\x18\x07 \x01(\x05R\x06weight\x12\x18\n\x07standby\x18\x08 \x01(\x08R\x07standb" +
+	"y\x12!\n\x0ctraffic_rate\x18\t \x01(\x03R\x0btrafficRate\x121\n\x06random\x18\n" +
+	" \x01(\x0b2\x19.nekopass.v1.RandomConfigR\x06random\x12=\n\nconge" +
+	"stion\x18\x0b \x01(\x0b2\x1d.nekopass.v1.TunnelCongestionR\ncong" +
+	"estion\x12(\n\x03mux\x18\x0c \x01(\x0b2\x16.nekopass.v1.MuxConfigR\x03mux" +
+	"\"y\n\x0fOriginTLSConfig\x12\x18\n\x07enabled\x18\x01 \x01(\x08R\x07enabled\x12\x1f\n" +
+	"\x0bserver_name\x18\x02 \x01(\tR\nserverName\x12\x17\n\x07root_ca\x18\x03 \x01(\tR" +
+	"\x06rootCa\x12\x12\n\x04alpn\x18\x04 \x03(\tR\x04alpn\"\x88\x04\n\x10SharedTLSInbound" +
+	"\x12\x0e\n\x02id\x18\x01 \x01(\x03R\x02id\x12\x12\n\x04port\x18\x02 \x01(\x05R\x04port\x12\x18\n\x07enabled\x18" +
+	"\x03 \x01(\x08R\x07enabled\x12$\n\x0bcertificate\x18\x04 \x01(\tB\x02\x18\x01R\x0bcertifi" +
+	"cate\x12#\n\x0bprivate_key\x18\x05 \x01(\tB\x02\x18\x01R\nprivateKey\x12\x1f\n\x0ball" +
+	"owed_sni\x18\x06 \x03(\tR\nallowedSni\x12(\n\x10reject_empty_sni\x18\x07" +
+	" \x01(\x08R\x0erejectEmptySni\x12&\n\x0fdefault_rule_id\x18\x08 \x01(\x03R\rd" +
+	"efaultRuleId\x12!\n\x0cproxy_accept\x18\t \x01(\tR\x0bproxyAccept\x12" +
+	"%\n\x0emax_handshakes\x18\n \x01(\x05R\rmaxHandshakes\x12:\n\x19handsh" +
+	"ake_timeout_seconds\x18\x0b \x01(\x05R\x17handshakeTimeoutSecon" +
+	"ds\x12*\n\x0fmin_tls_version\x18\x0c \x01(\tB\x02\x18\x01R\rminTlsVersion\x12 " +
+	"\n\x0bpassthrough\x18\r \x01(\x08R\x0bpassthrough\x12$\n\x0equic_hop_por" +
+	"ts\x18\x0e \x01(\tR\x0cquicHopPorts\"b\n\x10ACMEHTTPEndpoint\x12\x12\n\x04po" +
+	"rt\x18\x01 \x01(\x05R\x04port\x12:\n\nchallenges\x18\x02 \x03(\x0b2\x1a.nekopass.v1" +
+	".ACMEChallengeR\nchallenges\"\x89\x01\n\nTunnelLink\x12&\n\x0fing" +
+	"ress_node_id\x18\x01 \x01(\x03R\ringressNodeId\x12\x14\n\x05token\x18\x02 \x01(\t" +
+	"R\x05token\x12=\n\ncongestion\x18\x03 \x01(\x0b2\x1d.nekopass.v1.Tunnel" +
+	"CongestionR\ncongestion\"f\n\x10TunnelCongestion\x12\x16\n\x06br" +
+	"utal\x18\x01 \x01(\x08R\x06brutal\x12\x19\n\x08send_bps\x18\x02 \x01(\x04R\x07sendBps\x12\x1f\n" +
+	"\x0breceive_bps\x18\x03 \x01(\x04R\nreceiveBps\"\xa1\x01\n\tMuxConfig\x12\x18\n\x07" +
+	"enabled\x18\x01 \x01(\x08R\x07enabled\x12'\n\x0fmax_connections\x18\x02 \x01(\x05R" +
+	"\x0emaxConnections\x12\x1f\n\x0bmax_streams\x18\x03 \x01(\x05R\nmaxStreams" +
+	"\x120\n\x14idle_timeout_seconds\x18\x04 \x01(\x05R\x12idleTimeoutSecon" +
+	"ds\"\xe0\x01\n\nEgressRule\x12\x17\n\x07rule_id\x18\x01 \x01(\x03R\x06ruleId\x12&\n\x0fin" +
+	"gress_node_id\x18\x02 \x01(\x03R\ringressNodeId\x12\x18\n\x07targets\x18\x03 " +
+	"\x03(\tR\x07targets\x12\x17\n\x07user_id\x18\x04 \x01(\x03R\x06userId\x12\x1f\n\x0bquota_e" +
+	"poch\x18\x05 \x01(\x03R\nquotaEpoch\x12!\n\x0cexpires_unix\x18\x06 \x01(\x03R\x0bex" +
+	"piresUnix\x12\x1a\n\x08protocol\x18\x07 \x01(\tR\x08protocol\"\x8b\x04\n\x0eContro" +
+	"lMessage\x12\x1a\n\x08revision\x18\x01 \x01(\x03R\x08revision\x12-\n\x05users\x18\x02 " +
+	"\x03(\x0b2\x17.nekopass.v1.UserPolicyR\x05users\x12'\n\x05rules\x18\x03 \x03" +
+	"(\x0b2\x11.nekopass.v1.RuleR\x05rules\x12+\n\x04node\x18\x04 \x01(\x0b2\x17.nek" +
+	"opass.v1.NodeConfigR\x04node\x12A\n\x12acknowledged_usage\x18" +
+	"\x05 \x03(\x0b2\x12.nekopass.v1.UsageR\x11acknowledgedUsage\x12:\n\x0c" +
+	"tunnel_links\x18\x06 \x03(\x0b2\x17.nekopass.v1.TunnelLinkR\x0btun" +
+	"nelLinks\x12:\n\x0cegress_rules\x18\x07 \x03(\x0b2\x17.nekopass.v1.Egr" +
+	"essRuleR\x0begressRules\x122\n\x06update\x18\x08 \x01(\x0b2\x1a.nekopass." +
+	"v1.UpdateRequestR\x06update\x12)\n\x10control_endpoint\x18\t \x01" +
+	"(\tR\x0fcontrolEndpoint\x12>\n\rstate_restore\x18\n \x01(\x0b2\x19.nek" +
+	"opass.v1.StateRestoreR\x0cstateRestore\"\xb0\x02\n\x11UserStat" +
+	"eBaseline\x12\x17\n\x07user_id\x18\x01 \x01(\x03R\x06userId\x12\x1f\n\x0bquota_epoc" +
+	"h\x18\x02 \x01(\x03R\nquotaEpoch\x12\x16\n\x06issued\x18\x03 \x01(\x03R\x06issued\x12\x14\n\x05s" +
+	"pent\x18\x04 \x01(\x03R\x05spent\x12\x1a\n\x08released\x18\x05 \x01(\x03R\x08released\x12\x18\n" +
+	"\x07traffic\x18\x06 \x01(\x03R\x07traffic\x12'\n\x0funlimited_spent\x18\x07 \x01(\x03" +
+	"R\x0eunlimitedSpent\x12#\n\rcharged_bytes\x18\x08 \x01(\x03R\x0ccharged" +
+	"Bytes\x12/\n\x13metering_configured\x18\t \x01(\x08R\x12meteringConf" +
+	"igured\"\x93\x01\n\x0cStateRestore\x12\x1f\n\x0binstance_id\x18\x01 \x01(\tR\nin" +
+	"stanceId\x124\n\x05users\x18\x02 \x03(\x0b2\x1e.nekopass.v1.UserStateB" +
+	"aselineR\x05users\x12,\n\x05rules\x18\x03 \x03(\x0b2\x16.nekopass.v1.Rule" +
+	"UsageR\x05rules\"I\n\rUpdateRequest\x12\x1e\n\ngeneration\x18\x01 \x01(" +
+	"\x03R\ngeneration\x12\x18\n\x07version\x18\x02 \x01(\tR\x07version\"t\n\x0cUpdat" +
+	"eStatus\x12\x1e\n\ngeneration\x18\x01 \x01(\x03R\ngeneration\x12\x18\n\x07versi" +
+	"on\x18\x02 \x01(\tR\x07version\x12\x14\n\x05state\x18\x03 \x01(\tR\x05state\x12\x14\n\x05error" +
+	"\x18\x04 \x01(\tR\x05error\"\xda\x0b\n\nNodeConfig\x12\x18\n\x07enabled\x18\x01 \x01(\x08R\x07e" +
+	"nabled\x12\x1f\n\x0blisten_host\x18\x02 \x01(\tR\nlistenHost\x12\x19\n\x08port_" +
+	"min\x18\x03 \x01(\x05R\x07portMin\x12\x19\n\x08port_max\x18\x04 \x01(\x05R\x07portMax\x12'\n" +
+	"\x0fmax_connections\x18\x05 \x01(\x03R\x0emaxConnections\x120\n\x14dial_t" +
+	"imeout_seconds\x18\x06 \x01(\x05R\x12dialTimeoutSeconds\x120\n\x14idle" +
+	"_timeout_seconds\x18\x07 \x01(\x05R\x12idleTimeoutSeconds\x124\n\x16pr" +
+	"obe_interval_seconds\x18\x08 \x01(\x05R\x14probeIntervalSeconds" +
+	"\x12\x1b\n\tdisk_path\x18\t \x01(\tR\x08diskPath\x12-\n\x12network_interfa" +
+	"ces\x18\n \x03(\tR\x11networkInterfaces\x12.\n\x13tunnel_exit_enab" +
+	"led\x18\x0b \x01(\x08R\x11tunnelExitEnabled\x12,\n\x12tunnel_listen_ho" +
+	"st\x18\x0c \x01(\tR\x10tunnelListenHost\x12,\n\x12tunnel_listen_port" +
+	"\x18\r \x01(\x05R\x10tunnelListenPort\x12\x17\n\x07node_id\x18\x0e \x01(\x03R\x06nodeI" +
+	"d\x12'\n\x0ftunnel_protocol\x18\x0f \x01(\tR\x0etunnelProtocol\x12.\n\x03tl" +
+	"s\x18\x10 \x01(\x0b2\x1c.nekopass.v1.TLSServerConfigR\x03tls\x12+\n\x04dd" +
+	"ns\x18\x11 \x01(\x0b2\x17.nekopass.v1.DDNSConfigR\x04ddns\x12.\n\x13proxy" +
+	"_trusted_cidrs\x18\x12 \x03(\tR\x11proxyTrustedCidrs\x12*\n\x11targe" +
+	"t_deny_cidrs\x18\x13 \x03(\tR\x0ftargetDenyCidrs\x12/\n\x13security_" +
+	"configured\x18\x14 \x01(\x08R\x12securityConfigured\x127\n\x18udp_idle" +
+	"_timeout_seconds\x18\x15 \x01(\x05R\x15udpIdleTimeoutSeconds\x12(\n" +
+	"\x10report_public_ip\x18\x16 \x01(\x08R\x0ereportPublicIp\x12>\n\x0bip_re" +
+	"covery\x18\x17 \x01(\x0b2\x1d.nekopass.v1.IPRecoveryConfigR\nipR" +
+	"ecovery\x12@\n\x0ctls_inbounds\x18\x18 \x03(\x0b2\x1d.nekopass.v1.Shar" +
+	"edTLSInboundR\x0btlsInbounds\x12(\n\x10tls_inbound_only\x18\x19 " +
+	"\x01(\x08R\x0etlsInboundOnly\x12:\n\tacme_http\x18\x1a \x03(\x0b2\x1d.nekopas" +
+	"s.v1.ACMEHTTPEndpointR\x08acmeHttp\x121\n\x06random\x18\x1b \x01(\x0b2" +
+	"\x19.nekopass.v1.RandomConfigR\x06random\x12(\n\x10bandwidth_" +
+	"up_bps\x18\x1c \x01(\x04R\x0ebandwidthUpBps\x12,\n\x12bandwidth_down_b" +
+	"ps\x18\x1d \x01(\x04R\x10bandwidthDownBps\x12%\n\x0ebrutal_enabled\x18\x1e \x01" +
+	"(\x08R\rbrutalEnabled\x129\n\x19client_tcp_brutal_enabled\x18\x1f" +
+	" \x01(\x08R\x16clientTcpBrutalEnabled\x12(\n\x03mux\x18  \x01(\x0b2\x16.neko" +
+	"pass.v1.MuxConfigR\x03mux\x122\n\x15proxy_nyanpass_compat\x18" +
+	"! \x01(\x08R\x13proxyNyanpassCompat\"\x98\x04\n\x10IPRecoveryConfig\x12" +
+	"\x18\n\x07enabled\x18\x01 \x01(\x08R\x07enabled\x12\x1e\n\ngeneration\x18\x02 \x01(\x03R\ng" +
+	"eneration\x12\x1b\n\ttarget_ip\x18\x03 \x01(\tR\x08targetIp\x12+\n\x11failur" +
+	"e_threshold\x18\x04 \x01(\x05R\x10failureThreshold\x12)\n\x10cooldown_" +
+	"seconds\x18\x05 \x01(\x05R\x0fcooldownSeconds\x12#\n\rinstance_type\x18" +
+	"\x06 \x01(\tR\x0cinstanceType\x12\x1d\n\nauth_token\x18\x07 \x01(\tR\tauthTok" +
+	"en\x12*\n\x11share_group_token\x18\x08 \x01(\tR\x0fshareGroupToken\x12\x1d" +
+	"\n\naccount_id\x18\t \x01(\tR\taccountId\x12\x1f\n\x0bregion_name\x18\n \x01" +
+	"(\tR\nregionName\x12\x1f\n\x0binstance_id\x18\x0b \x01(\tR\ninstanceId\x12" +
+	"\x1b\n\tstatic_ip\x18\x0c \x01(\x08R\x08staticIp\x12%\n\x0ereset_sequence\x18\r" +
+	" \x01(\x03R\rresetSequence\x12!\n\x0cbinding_mode\x18\x0e \x01(\tR\x0bbindi" +
+	"ngMode\x12\x1d\n\nprofile_id\x18\x0f \x01(\tR\tprofileId\"\xd2\x03\n\x10IPReco" +
+	"veryStatus\x12\x1e\n\ngeneration\x18\x01 \x01(\x03R\ngeneration\x12\x14\n\x05st" +
+	"ate\x18\x02 \x01(\tR\x05state\x12\x1a\n\x08failures\x18\x03 \x01(\x05R\x08failures\x12\x1c\n\t" +
+	"reachable\x18\x04 \x01(\x08R\treachable\x12!\n\x0cchecked_unix\x18\x05 \x01(\x03" +
+	"R\x0bcheckedUnix\x12*\n\x11last_attempt_unix\x18\x06 \x01(\x03R\x0flastAt" +
+	"temptUnix\x12*\n\x11last_changed_unix\x18\x07 \x01(\x03R\x0flastChange" +
+	"dUnix\x12.\n\x13cooldown_until_unix\x18\x08 \x01(\x03R\x11cooldownUnti" +
+	"lUnix\x12\x15\n\x06old_ip\x18\t \x01(\tR\x05oldIp\x12\x15\n\x06new_ip\x18\n \x01(\tR\x05ne" +
+	"wIp\x12\x14\n\x05error\x18\x0b \x01(\tR\x05error\x12\x1f\n\x0binstance_id\x18\x0c \x01(\tR\n" +
+	"instanceId\x12\x1d\n\naccount_id\x18\r \x01(\tR\taccountId\x12\x1f\n\x0breg" +
+	"ion_name\x18\x0e \x01(\tR\nregionName\"\x98\x03\n\nDDNSConfig\x12\x18\n\x07ena" +
+	"bled\x18\x01 \x01(\x08R\x07enabled\x12\x1e\n\ngeneration\x18\x02 \x01(\x03R\ngenerat" +
+	"ion\x12\x1a\n\x08provider\x18\x03 \x01(\tR\x08provider\x12\x1f\n\x0brecord_name\x18\x04" +
+	" \x01(\tR\nrecordName\x12\x17\n\x07zone_id\x18\x05 \x01(\tR\x06zoneId\x12\x14\n\x05tok" +
+	"en\x18\x06 \x01(\tR\x05token\x12\x12\n\x04ipv4\x18\x07 \x01(\x08R\x04ipv4\x12\x12\n\x04ipv6\x18\x08 \x01(" +
+	"\x08R\x04ipv6\x12)\n\x10interval_seconds\x18\t \x01(\x05R\x0fintervalSecon" +
+	"ds\x12\x10\n\x03ttl\x18\n \x01(\x05R\x03ttl\x12\x19\n\x08ipv4_url\x18\x0b \x01(\tR\x07ipv4Url\x12" +
+	"\x19\n\x08ipv6_url\x18\x0c \x01(\tR\x07ipv6Url\x12\x1b\n\tip_source\x18\r \x01(\tR\x08i" +
+	"pSource\x12,\n\x12ignore_private_ips\x18\x0e \x01(\x08R\x10ignorePriva" +
+	"teIps\"\x90\x02\n\nDDNSStatus\x12\x1e\n\ngeneration\x18\x01 \x01(\x03R\ngenera" +
+	"tion\x12\x14\n\x05state\x18\x02 \x01(\tR\x05state\x12\x12\n\x04ipv4\x18\x03 \x01(\tR\x04ipv4\x12\x12" +
+	"\n\x04ipv6\x18\x04 \x01(\tR\x04ipv6\x12!\n\x0cchecked_unix\x18\x05 \x01(\x03R\x0bchecke" +
+	"dUnix\x12!\n\x0cupdated_unix\x18\x06 \x01(\x03R\x0bupdatedUnix\x12\x14\n\x05erro" +
+	"r\x18\x07 \x01(\tR\x05error\x12#\n\robserved_ipv4\x18\x08 \x01(\tR\x0cobservedI" +
+	"pv4\x12#\n\robserved_ipv6\x18\t \x01(\tR\x0cobservedIpv6\"8\n\x0cRand" +
+	"omConfig\x12\x16\n\x06cipher\x18\x01 \x01(\tR\x06cipher\x12\x10\n\x03key\x18\x02 \x01(\tR\x03k" +
+	"ey\"\x99\x01\n\x11QUICPaddingConfig\x12\x18\n\x07enabled\x18\x01 \x01(\x08R\x07enabl" +
+	"ed\x12\x1f\n\x0bmax_padding\x18\x02 \x01(\x05R\nmaxPadding\x12\x1f\n\x0bburst_byt" +
+	"es\x18\x03 \x01(\x05R\nburstBytes\x12(\n\x10bytes_per_second\x18\x04 \x01(\x05R\x0e" +
+	"bytesPerSecond\"\xa1\x04\n\x0fTLSClientConfig\x12\x1f\n\x0bserver_nam" +
+	"e\x18\x01 \x01(\tR\nserverName\x12 \n\x0bfingerprint\x18\x02 \x01(\tR\x0bfinger" +
+	"print\x12\x17\n\x07root_ca\x18\x03 \x01(\tR\x06rootCa\x12\x12\n\x04path\x18\x04 \x01(\tR\x04pa" +
+	"th\x12\x1b\n\tpool_size\x18\x05 \x01(\x05R\x08poolSize\x12*\n\x11stream_window" +
+	"_mib\x18\x06 \x01(\x05R\x0fstreamWindowMib\x122\n\x15connection_window" +
+	"_mib\x18\x07 \x01(\x05R\x13connectionWindowMib\x12\x12\n\x04host\x18\x08 \x01(\tR\x04h" +
+	"ost\x124\n\x16require_response_proof\x18\t \x01(\x08R\x14requireResp" +
+	"onseProof\x12#\n\rsequence_auth\x18\n \x01(\x08R\x0csequenceAuth\x12'" +
+	"\n\x0fpadding_enabled\x18\x0b \x01(\x08R\x0epaddingEnabled\x12%\n\x0epaddi" +
+	"ng_scheme\x18\x0c \x03(\tR\rpaddingScheme\x12\x1f\n\x0bmax_streams\x18\r " +
+	"\x01(\x05R\nmaxStreams\x12A\n\x0cquic_padding\x18\x0e \x01(\x0b2\x1e.nekopass" +
+	".v1.QUICPaddingConfigR\x0bquicPadding\"\xf7\x04\n\x0fTLSServer" +
+	"Config\x12\x1f\n\x0bserver_name\x18\x01 \x01(\tR\nserverName\x12 \n\x0bcerti" +
+	"ficate\x18\x02 \x01(\tR\x0bcertificate\x12\x1f\n\x0bprivate_key\x18\x03 \x01(\tR\n" +
+	"privateKey\x12\x12\n\x04path\x18\x04 \x01(\tR\x04path\x12*\n\x11stream_window_" +
+	"mib\x18\x05 \x01(\x05R\x0fstreamWindowMib\x122\n\x15connection_window_" +
+	"mib\x18\x06 \x01(\x05R\x13connectionWindowMib\x12\x1f\n\x0bmax_streams\x18\x07 " +
+	"\x01(\x05R\nmaxStreams\x12%\n\x0echallenge_port\x18\x08 \x01(\x05R\rchallen" +
+	"gePort\x12:\n\nchallenges\x18\t \x03(\x0b2\x1a.nekopass.v1.ACMECha" +
+	"llengeR\nchallenges\x12\x1d\n\nsite_title\x18\n \x01(\tR\tsiteTitl" +
+	"e\x12\x12\n\x04host\x18\x0b \x01(\tR\x04host\x12!\n\x0cfallback_url\x18\x0c \x01(\tR\x0bfal" +
+	"lbackUrl\x12'\n\x0fpadding_enabled\x18\r \x01(\x08R\x0epaddingEnable" +
+	"d\x12%\n\x0epadding_scheme\x18\x0e \x03(\tR\rpaddingScheme\x12\x1f\n\x0bpubl" +
+	"ic_port\x18\x0f \x01(\x05R\npublicPort\x12A\n\x0cquic_padding\x18\x10 \x01(\x0b2" +
+	"\x1e.nekopass.v1.QUICPaddingConfigR\x0bquicPadding\"\xa9\x01\n" +
+	"\rACMEChallenge\x12\x16\n\x06domain\x18\x01 \x01(\tR\x06domain\x12\x14\n\x05token\x18" +
+	"\x02 \x01(\tR\x05token\x12+\n\x11key_authorization\x18\x03 \x01(\tR\x10keyAuth" +
+	"orization\x12\x1a\n\x08revision\x18\x04 \x01(\x03R\x08revision\x12!\n\x0cexpires" +
+	"_unix\x18\x05 \x01(\x03R\x0bexpiresUnix\"\xf9\x07\n\x05Probe\x12\x1d\n\nsampled_at" +
+	"\x18\x01 \x01(\x03R\tsampledAt\x12\x1f\n\x0bcpu_percent\x18\x02 \x01(\x01R\ncpuPerce" +
+	"nt\x12!\n\x0cmemory_total\x18\x03 \x01(\x03R\x0bmemoryTotal\x12\x1f\n\x0bmemory_" +
+	"used\x18\x04 \x01(\x03R\nmemoryUsed\x12\x1d\n\ndisk_total\x18\x05 \x01(\x03R\tdisk" +
+	"Total\x12\x1b\n\tdisk_used\x18\x06 \x01(\x03R\x08diskUsed\x12\x17\n\x07rx_mbps\x18\x07 " +
+	"\x01(\x01R\x06rxMbps\x12\x17\n\x07tx_mbps\x18\x08 \x01(\x01R\x06txMbps\x12'\n\x0ftcp_conn" +
+	"ections\x18\t \x01(\x03R\x0etcpConnections\x12\x1f\n\x0budp_sockets\x18\n \x01" +
+	"(\x03R\nudpSockets\x12\x14\n\x05load1\x18\x0b \x01(\x01R\x05load1\x12\x14\n\x05load5\x18\x0c " +
+	"\x01(\x01R\x05load5\x12\x16\n\x06load15\x18\r \x01(\x01R\x06load15\x12\x1b\n\tcpu_ready\x18" +
+	"\x0e \x01(\x08R\x08cpuReady\x12!\n\x0cmemory_ready\x18\x0f \x01(\x08R\x0bmemoryRea" +
+	"dy\x12\x1d\n\ndisk_ready\x18\x10 \x01(\x08R\tdiskReady\x12#\n\rnetwork_rea" +
+	"dy\x18\x11 \x01(\x08R\x0cnetworkReady\x12+\n\x11connections_ready\x18\x12 \x01(" +
+	"\x08R\x10connectionsReady\x12\x1d\n\nload_ready\x18\x13 \x01(\x08R\tloadRea" +
+	"dy\x12%\n\x0euptime_seconds\x18\x14 \x01(\x03R\ruptimeSeconds\x12!\n\x0cupt" +
+	"ime_ready\x18\x15 \x01(\x08R\x0buptimeReady\x12:\n\x1adisk_read_bytes_" +
+	"per_second\x18\x16 \x01(\x01R\x16diskReadBytesPerSecond\x12<\n\x1bdisk" +
+	"_write_bytes_per_second\x18\x17 \x01(\x01R\x17diskWriteBytesPer" +
+	"Second\x12\"\n\rdisk_io_ready\x18\x18 \x01(\x08R\x0bdiskIoReady\x12\x1f\n\x0bdi" +
+	"sk_device\x18\x19 \x01(\tR\ndiskDevice\x12\x17\n\x07boot_id\x18\x1a \x01(\tR\x06bo" +
+	"otId\x12H\n\x10network_counters\x18\x1b \x03(\x0b2\x1d.nekopass.v1.Int" +
+	"erfaceTrafficR\x0fnetworkCounters\x124\n\x16network_counte" +
+	"rs_ready\x18\x1c \x01(\x08R\x14networkCountersReady\"\\\n\x10Interfac" +
+	"eTraffic\x12\x12\n\x04name\x18\x01 \x01(\tR\x04name\x12\x19\n\x08rx_bytes\x18\x02 \x01(\x03R\x07" +
+	"rxBytes\x12\x19\n\x08tx_bytes\x18\x03 \x01(\x03R\x07txBytes2P\n\x07Control\x12E\n" +
+	"\x07Connect\x12\x19.nekopass.v1.AgentMessage\x1a\x1b.nekopass.v" +
+	"1.ControlMessage(\x010\x01B0Z.github.com/nekopass/neko" +
+	"pass/internal/protocolb\x06proto3"
 
 var (
 	file_api_control_proto_rawDescOnce sync.Once

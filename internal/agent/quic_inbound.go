@@ -20,6 +20,7 @@ const (
 	maxQUICPendingPackets    = 4
 	maxQUICPendingBytes      = 8 * 1024
 	quicPendingTTL           = 3 * time.Second
+	maxQUICSessionSCIDs      = 4
 )
 
 type quicInboundRoute struct {
@@ -38,6 +39,16 @@ type quicInboundSnapshot struct {
 	claimed map[string]bool
 }
 
+type quicPeerKey struct {
+	port   int
+	source netip.AddrPort
+}
+
+type quicReplyTarget struct {
+	conn   *net.UDPConn
+	source netip.AddrPort
+}
+
 type quicPendingHandshake struct {
 	created   time.Time
 	peerIP    string
@@ -47,31 +58,79 @@ type quicPendingHandshake struct {
 }
 
 type quicSession struct {
-	listener *quicInboundListener
-	route    *quicInboundRoute
-	source   netip.AddrPort
-	rate     int64
-	queue    chan []byte
-	ctx      context.Context
-	cancel   context.CancelFunc
-	last     atomic.Int64
+	listener     *quicInboundListener
+	route        *quicInboundRoute
+	peerAddr     netip.Addr
+	peerIP       string
+	activePort   int
+	activeSource netip.AddrPort
+	reply        atomic.Pointer[quicReplyTarget]
+	scids        []string
+	rate         int64
+	queue        chan []byte
+	ctx          context.Context
+	cancel       context.CancelFunc
+	last         atomic.Int64
 }
 
 type quicInboundListener struct {
-	conn     *net.UDPConn
-	address  string
-	ctx      context.Context
-	cancel   context.CancelFunc
-	snapshot atomic.Pointer[quicInboundSnapshot]
+	listenHost string
+	hopSpec    string
+	conns      map[int]*net.UDPConn
+	closeOnce  sync.Once
+	ctx        context.Context
+	cancel     context.CancelFunc
+	snapshot   atomic.Pointer[quicInboundSnapshot]
 
 	mu           sync.Mutex
-	sessions     map[netip.AddrPort]*quicSession
-	pending      map[netip.AddrPort]*quicPendingHandshake
+	sessions     map[quicPeerKey]*quicSession
+	dcids        map[string]*quicSession
+	dcidLens     map[int]int
+	pending      map[quicPeerKey]*quicPendingHandshake
 	pendingPeers map[string]int
 }
 
+func (l *quicInboundListener) closeAllConns() {
+	l.closeOnce.Do(func() {
+		for _, conn := range l.conns {
+			_ = conn.Close()
+		}
+		l.mu.Lock()
+		for _, s := range l.sessions {
+			s.cancel()
+		}
+		l.mu.Unlock()
+	})
+}
+
+func (l *quicInboundListener) registerSessionSCID(s *quicSession, cid string) {
+	if len(cid) < 4 || len(cid) > 20 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if s.ctx.Err() != nil {
+		return
+	}
+	for _, existing := range s.scids {
+		if existing == cid {
+			return
+		}
+	}
+	if len(s.scids) >= maxQUICSessionSCIDs {
+		return
+	}
+	if prev := l.dcids[cid]; prev != nil && prev != s {
+		return
+	}
+	l.dcids[cid] = s
+	l.dcidLens[len(cid)]++
+	s.scids = append(s.scids, cid)
+}
+
 // Called with Engine.mu held. Opens a shared UDP/QUIC SNI passthrough listener
-// only on SharedTLSInbounds that actually have at least one UDP rule assigned.
+// (plus any configured user-space QUIC hopping ports) only on SharedTLSInbounds
+// that actually have at least one enabled UDP rule assigned.
 func (e *Engine) configureQUICInbounds(c *pb.ControlMessage, restart bool) []string {
 	if e.quicInbounds == nil {
 		e.quicInbounds = map[int64]*quicInboundListener{}
@@ -86,10 +145,22 @@ func (e *Engine) configureQUICInbounds(c *pb.ControlMessage, restart bool) []str
 	}
 
 	wanted := map[int64]*pb.SharedTLSInbound{}
+	wantedHop := map[int64]string{}
+	wantedPorts := map[int64][]int{}
 	if c.Node != nil && c.Node.Enabled {
 		for _, cfg := range c.Node.TlsInbounds {
 			if cfg.Enabled && cfg.Passthrough && hasUDPRule[cfg.Id] {
+				extra, norm, err := tlsinbound.ParseQUICHopPorts(cfg.QuicHopPorts, int(cfg.Port))
+				if err != nil {
+					errs = append(errs, fmt.Sprintf("QUIC inbound %d: %v", cfg.Id, err))
+					continue
+				}
 				wanted[cfg.Id] = cfg
+				wantedHop[cfg.Id] = norm
+				ports := make([]int, 0, 1+len(extra))
+				ports = append(ports, int(cfg.Port))
+				ports = append(ports, extra...)
+				wantedPorts[cfg.Id] = ports
 			}
 		}
 	}
@@ -97,9 +168,9 @@ func (e *Engine) configureQUICInbounds(c *pb.ControlMessage, restart bool) []str
 	for id, l := range e.quicInbounds {
 		cfg := wanted[id]
 		old := l.snapshot.Load()
-		if cfg == nil || old.config.Port != cfg.Port || l.address != net.JoinHostPort(c.Node.ListenHost, strconv.Itoa(int(cfg.Port))) {
+		if cfg == nil || old.config.Port != cfg.Port || l.listenHost != c.Node.ListenHost || l.hopSpec != wantedHop[id] {
 			l.cancel()
-			l.conn.Close()
+			l.closeAllConns()
 			for _, r := range old.routes {
 				r.cancel()
 			}
@@ -188,37 +259,52 @@ func (e *Engine) configureQUICInbounds(c *pb.ControlMessage, restart bool) []str
 		}
 
 		if l == nil {
-			addrStr := net.JoinHostPort(c.Node.ListenHost, strconv.Itoa(int(cfg.Port)))
-			udpAddr, err := net.ResolveUDPAddr("udp", addrStr)
-			if err != nil {
-				for _, r := range snapshot.routes {
-					r.cancel()
+			ports := wantedPorts[id]
+			conns := make(map[int]*net.UDPConn, len(ports))
+			var bindErr error
+			for _, p := range ports {
+				addrStr := net.JoinHostPort(c.Node.ListenHost, strconv.Itoa(p))
+				udpAddr, err := net.ResolveUDPAddr("udp", addrStr)
+				if err != nil {
+					bindErr = fmt.Errorf("port %d: %w", p, err)
+					break
 				}
-				errs = append(errs, fmt.Sprintf("QUIC inbound %d: %v", id, err))
-				continue
+				conn, err := net.ListenUDP("udp", udpAddr)
+				if err != nil {
+					bindErr = fmt.Errorf("port %d: %w", p, err)
+					break
+				}
+				conns[p] = conn
 			}
-			conn, err := net.ListenUDP("udp", udpAddr)
-			if err != nil {
+			if bindErr != nil {
+				for _, conn := range conns {
+					_ = conn.Close()
+				}
 				for _, r := range snapshot.routes {
 					r.cancel()
 				}
-				errs = append(errs, fmt.Sprintf("QUIC inbound %d: %v", id, err))
+				errs = append(errs, fmt.Sprintf("QUIC inbound %d: %v", id, bindErr))
 				continue
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			l = &quicInboundListener{
-				conn:         conn,
-				address:      addrStr,
+				listenHost:   c.Node.ListenHost,
+				hopSpec:      wantedHop[id],
+				conns:        conns,
 				ctx:          ctx,
 				cancel:       cancel,
-				sessions:     map[netip.AddrPort]*quicSession{},
-				pending:      map[netip.AddrPort]*quicPendingHandshake{},
+				sessions:     map[quicPeerKey]*quicSession{},
+				dcids:        map[string]*quicSession{},
+				dcidLens:     map[int]int{},
+				pending:      map[quicPeerKey]*quicPendingHandshake{},
 				pendingPeers: map[string]int{},
 			}
 			e.quicInbounds[id] = l
 			l.snapshot.Store(snapshot)
-			e.wg.Add(1)
-			go e.readQUICInbound(l)
+			for p, conn := range conns {
+				e.wg.Add(1)
+				go e.readQUICPort(l, p, conn)
+			}
 		} else {
 			l.snapshot.Store(snapshot)
 		}
@@ -226,12 +312,12 @@ func (e *Engine) configureQUICInbounds(c *pb.ControlMessage, restart bool) []str
 	return errs
 }
 
-func (l *quicInboundListener) dropPendingLocked(source netip.AddrPort) {
-	p := l.pending[source]
+func (l *quicInboundListener) dropPendingLocked(key quicPeerKey) {
+	p := l.pending[key]
 	if p == nil {
 		return
 	}
-	delete(l.pending, source)
+	delete(l.pending, key)
 	l.pendingPeers[p.peerIP]--
 	if l.pendingPeers[p.peerIP] <= 0 {
 		delete(l.pendingPeers, p.peerIP)
@@ -239,31 +325,65 @@ func (l *quicInboundListener) dropPendingLocked(source netip.AddrPort) {
 }
 
 func (l *quicInboundListener) prunePendingLocked(now time.Time) {
-	for src, p := range l.pending {
+	for k, p := range l.pending {
 		if now.Sub(p.created) > quicPendingTTL {
-			l.dropPendingLocked(src)
+			l.dropPendingLocked(k)
 		}
 	}
 }
 
-func (e *Engine) readQUICInbound(l *quicInboundListener) {
+// lookupMigratedSessionLocked matches a QUIC 1-RTT Short Header packet carrying an
+// active server-assigned Destination Connection ID from the same client IP, allowing
+// seamless Hysteria2 port hopping across ports and NAT source-port changes without
+// exposing any unauthenticated probe response.
+func (l *quicInboundListener) lookupMigratedSessionLocked(pkt []byte, port int, conn *net.UDPConn, source netip.AddrPort) *quicSession {
+	// QUIC Short Header (1-RTT): header form bit (0x80) == 0, fixed bit (0x40) == 1.
+	if len(pkt) < 5 || pkt[0]&0xc0 != 0x40 || len(l.dcidLens) == 0 {
+		return nil
+	}
+	for cidLen := range l.dcidLens {
+		if 1+cidLen > len(pkt) {
+			continue
+		}
+		cand := l.dcids[string(pkt[1:1+cidLen])]
+		if cand == nil || cand.ctx.Err() != nil || !cand.route.account.valid() {
+			continue
+		}
+		// Require same client IP to prevent cross-peer session hijacking while
+		// fully supporting port hopping and NAT source-port rebinding.
+		if cand.peerAddr != source.Addr() {
+			continue
+		}
+		oldKey := quicPeerKey{port: cand.activePort, source: cand.activeSource}
+		if l.sessions[oldKey] == cand {
+			delete(l.sessions, oldKey)
+		}
+		cand.activePort = port
+		cand.activeSource = source
+		cand.reply.Store(&quicReplyTarget{conn: conn, source: source})
+		l.sessions[quicPeerKey{port: port, source: source}] = cand
+		return cand
+	}
+	return nil
+}
+
+func (e *Engine) readQUICPort(l *quicInboundListener, port int, conn *net.UDPConn) {
 	defer e.wg.Done()
 	defer func() {
-		l.mu.Lock()
-		for _, s := range l.sessions {
-			s.cancel()
+		if l.ctx.Err() != nil {
+			l.closeAllConns()
 		}
-		l.mu.Unlock()
 	}()
 
 	buffer := make([]byte, maxDatagram)
 	lastPrune := time.Now()
 	for {
-		n, source, err := l.conn.ReadFromUDPAddrPort(buffer)
+		n, source, err := conn.ReadFromUDPAddrPort(buffer)
 		if err != nil {
 			return
 		}
 		source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
+		key := quicPeerKey{port: port, source: source}
 		now := time.Now()
 
 		l.mu.Lock()
@@ -272,8 +392,13 @@ func (e *Engine) readQUICInbound(l *quicInboundListener) {
 			lastPrune = now
 		}
 
-		// Fast path: existing authorized QUIC UDP session forwards raw datagrams at wire speed.
-		if session := l.sessions[source]; session != nil {
+		// Fast path 1: exact (inbound port, client IP:port) session lookup.
+		session := l.sessions[key]
+		// Fast path 2: QUIC 1-RTT DCID migration across hopping ports / NAT source ports.
+		if session == nil {
+			session = l.lookupMigratedSessionLocked(buffer[:n], port, conn, source)
+		}
+		if session != nil {
 			if session.ctx.Err() == nil && session.route.account.valid() {
 				charge := udpQueueCharge(n)
 				if e.udpQueued.Add(charge) <= maxQueuedUDPBytes {
@@ -293,7 +418,7 @@ func (e *Engine) readQUICInbound(l *quicInboundListener) {
 		}
 
 		// Anti-scanning classification path: only valid QUIC v1/v2 Initial packets are examined.
-		// Invalid/garbage UDP probes are silently dropped with zero response and zero state.
+		// Invalid/garbage UDP probes and forged 1-RTT packets with unknown DCIDs are silently dropped.
 		_, chunks, qErr := tlsinbound.ExtractQUICInitialCrypto(buffer[:n])
 		if qErr != nil {
 			l.mu.Unlock()
@@ -301,19 +426,19 @@ func (e *Engine) readQUICInbound(l *quicInboundListener) {
 		}
 
 		peerIP := source.Addr().String()
-		p := l.pending[source]
+		p := l.pending[key]
 		if p == nil {
 			if len(l.pending) >= maxQUICPendingHandshakes || l.pendingPeers[peerIP] >= maxQUICPendingPerPeer {
 				l.mu.Unlock()
 				continue
 			}
 			p = &quicPendingHandshake{created: now, peerIP: peerIP}
-			l.pending[source] = p
+			l.pending[key] = p
 			l.pendingPeers[peerIP]++
 		}
 
 		if len(p.packets) >= maxQUICPendingPackets || p.bytes+n > maxQUICPendingBytes {
-			l.dropPendingLocked(source)
+			l.dropPendingLocked(key)
 			l.mu.Unlock()
 			continue
 		}
@@ -324,7 +449,7 @@ func (e *Engine) readQUICInbound(l *quicInboundListener) {
 			}
 		}
 		if addErr != nil {
-			l.dropPendingLocked(source)
+			l.dropPendingLocked(key)
 			l.mu.Unlock()
 			continue
 		}
@@ -334,7 +459,7 @@ func (e *Engine) readQUICInbound(l *quicInboundListener) {
 
 		name, complete, parseErr := tlsinbound.ParseQUICClientHelloSNI(p.cryptoBuf.ContiguousPrefix())
 		if parseErr != nil {
-			l.dropPendingLocked(source)
+			l.dropPendingLocked(key)
 			l.mu.Unlock()
 			continue
 		}
@@ -345,7 +470,7 @@ func (e *Engine) readQUICInbound(l *quicInboundListener) {
 
 		// Handshake ClientHello complete: remove pending state and match against authorized SNI table.
 		packets := p.packets
-		l.dropPendingLocked(source)
+		l.dropPendingLocked(key)
 
 		snapshot := l.snapshot.Load()
 		cfg := snapshot.config
@@ -401,16 +526,20 @@ func (e *Engine) readQUICInbound(l *quicInboundListener) {
 		}
 
 		ctx, cancel := context.WithCancel(selected.ctx)
-		session := &quicSession{
-			listener: l,
-			route:    selected,
-			source:   source,
-			queue:    make(chan []byte, 16),
-			ctx:      ctx,
-			cancel:   cancel,
+		session = &quicSession{
+			listener:     l,
+			route:        selected,
+			peerAddr:     source.Addr(),
+			peerIP:       peerIP,
+			activePort:   port,
+			activeSource: source,
+			queue:        make(chan []byte, 16),
+			ctx:          ctx,
+			cancel:       cancel,
 		}
+		session.reply.Store(&quicReplyTarget{conn: conn, source: source})
 		session.last.Store(now.UnixNano())
-		l.sessions[source] = session
+		l.sessions[key] = session
 
 		for _, pkt := range packets {
 			charge := udpQueueCharge(len(pkt))
@@ -440,8 +569,18 @@ func (e *Engine) runQUICSession(s *quicSession) {
 	defer func() {
 		s.cancel()
 		l.mu.Lock()
-		if l.sessions[s.source] == s {
-			delete(l.sessions, s.source)
+		curKey := quicPeerKey{port: s.activePort, source: s.activeSource}
+		if l.sessions[curKey] == s {
+			delete(l.sessions, curKey)
+		}
+		for _, cid := range s.scids {
+			if l.dcids[cid] == s {
+				delete(l.dcids, cid)
+				l.dcidLens[len(cid)]--
+				if l.dcidLens[len(cid)] <= 0 {
+					delete(l.dcidLens, len(cid))
+				}
+			}
 		}
 		for {
 			select {
@@ -449,8 +588,8 @@ func (e *Engine) runQUICSession(s *quicSession) {
 				e.udpQueued.Add(-udpQueueCharge(len(p)))
 			default:
 				l.mu.Unlock()
-				a.removeIP(s.source.Addr().String())
-				route.runtime.removeIP(s.source.Addr().String())
+				a.removeIP(s.peerIP)
+				route.runtime.removeIP(s.peerIP)
 				route.runtime.close()
 				a.active.Add(-1)
 				e.connections.Add(-1)
@@ -507,11 +646,19 @@ func (e *Engine) runQUICSession(s *quicSession) {
 			if err != nil {
 				return
 			}
+			// Capture plaintext server SCID from upstream QUIC Long Header packets
+			// so subsequent client port-hopping 1-RTT packets can seamlessly migrate.
+			if n >= 11 && buf[0]&0xc0 == 0xc0 {
+				if scid, ok := tlsinbound.ExtractQUICLongHeaderSCID(buf[:n]); ok {
+					l.registerSessionSCID(s, string(scid))
+				}
+			}
 			reservation, ok := reserve(n)
 			if !ok {
 				continue
 			}
-			written, err := l.conn.WriteToUDPAddrPort(buf[:n], s.source)
+			rt := s.reply.Load()
+			written, err := rt.conn.WriteToUDPAddrPort(buf[:n], rt.source)
 			reservation.finish(written)
 			if err != nil {
 				return

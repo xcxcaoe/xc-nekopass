@@ -21,7 +21,7 @@ import (
 
 func (s *Server) ruleIngressGroups(w http.ResponseWriter, r *http.Request) {
 	u := ruleActor(r)
-	rows, err := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.public_address,g.ingress_tls_port,
+	rows, err := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,
  COALESCE(BOOL_AND(n.allow_direct),false) AS allow_direct,
  COALESCE((SELECT count(*) FROM node_group_members m2 JOIN user_nodes un2 ON un2.node_id=m2.node_id AND un2.user_id=$1 JOIN nodes n2 ON n2.id=m2.node_id AND n2.enabled AND n2.ingress_enabled WHERE m2.group_id=g.id AND m2.role<>'disabled'),0) AS member_count,
  COALESCE((SELECT count(*) FROM node_group_members m2 JOIN user_nodes un2 ON un2.node_id=m2.node_id AND un2.user_id=$1 JOIN nodes n2 ON n2.id=m2.node_id AND n2.enabled AND n2.ingress_enabled WHERE m2.group_id=g.id AND m2.role<>'disabled' AND n2.last_seen>now()-interval '12 seconds'),0) AS online_count,
@@ -34,7 +34,7 @@ func (s *Server) ruleIngressGroups(w http.ResponseWriter, r *http.Request) {
  JOIN user_nodes un ON un.node_id=m.node_id AND un.user_id=$1
  JOIN nodes n ON n.id=m.node_id AND n.enabled AND n.ingress_enabled
  WHERE g.enabled
- GROUP BY g.id,g.name,g.public_address,g.ingress_tls_port,g.sort_order
+ GROUP BY g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.sort_order
  ORDER BY g.sort_order,g.id`, u.ID)
 	s.sendRows(w, rows, err)
 }
@@ -873,6 +873,13 @@ func validateAndPrepareIngressGroupRule(ctx context.Context, tx pgx.Tx, in *Rule
 			}
 			if quicConflict {
 				return errors.New("指定端口已被入口组节点的共享 QUIC/UDP SNI 入站占用")
+			}
+			var hopConflict bool
+			if hopConflict, err = udpPortInQUICHopOnGroup(ctx, tx, in.IngressGroupID, in.ListenPort); err != nil {
+				return err
+			}
+			if hopConflict {
+				return errors.New("指定端口已被入口组节点的共享 QUIC 跳跃端口段占用")
 			}
 		}
 	}

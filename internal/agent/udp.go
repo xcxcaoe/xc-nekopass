@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	pb "github.com/nekopass/nekopass/internal/protocol"
+	"github.com/nekopass/nekopass/internal/tlsinbound"
 )
 
 const maxDatagram = 65535
@@ -226,21 +228,31 @@ func (e *Engine) readUDP(l *udpListener, a *Account, count *atomic.Int64) {
 	}
 }
 
+func resolveUDPTarget(raw string) string {
+	h, start, end, isRange, err := tlsinbound.ParseTargetPortRange(raw)
+	if err != nil || !isRange {
+		return raw
+	}
+	port := start + rand.IntN(end-start+1)
+	return net.JoinHostPort(h, strconv.Itoa(port))
+}
+
 func (r *ruleRuntime) dialDatagram(ctx context.Context, queued *atomic.Int64) (net.Conn, func(), error) {
 	tried := map[int]bool{}
 	for len(tried) < len(r.targets) {
 		i := r.selectTarget(tried)
 		tried[i] = true
+		targetAddr := resolveUDPTarget(r.targets[i])
 		dialCtx, cancel := context.WithTimeout(ctx, r.dialTimeout)
 		var conn net.Conn
 		var err error
 		var releaseExit func()
 		if r.policy.EgressGroupId != 0 {
-			conn, releaseExit, err = r.egress.dial(dialCtx, ctx, r.group.Load(), r.targets[i], true)
+			conn, releaseExit, err = r.egress.dial(dialCtx, ctx, r.group.Load(), targetAddr, true)
 		} else if r.policy.EgressNodeId == 0 {
-			conn, err = r.dialTarget(dialCtx, "udp", r.targets[i])
+			conn, err = r.dialTarget(dialCtx, "udp", targetAddr)
 		} else {
-			conn, err = dialDatagramTunnel(dialCtx, ctx, r.policy, r.targets[i], r.h2, queued)
+			conn, err = dialDatagramTunnel(dialCtx, ctx, r.policy, targetAddr, r.h2, queued)
 		}
 		cancel()
 		if err == nil {

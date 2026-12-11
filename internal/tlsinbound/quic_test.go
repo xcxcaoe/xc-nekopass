@@ -179,3 +179,72 @@ func TestReadQUICInitialSNI(t *testing.T) {
 		t.Fatal("expected error for garbage UDP packet")
 	}
 }
+
+func TestParseQUICHopPorts(t *testing.T) {
+	extra, norm, err := ParseQUICHopPorts("20530-20535, 20540", 20530)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(extra) != 6 || extra[0] != 20531 || extra[4] != 20535 || extra[5] != 20540 {
+		t.Fatalf("unexpected extra ports: %v", extra)
+	}
+	if norm != "20531-20535,20540" {
+		t.Fatalf("unexpected normalized spec: %q", norm)
+	}
+
+	// Only primary port collapses cleanly to empty.
+	extra, norm, err = ParseQUICHopPorts("20530", 20530)
+	if err != nil || len(extra) != 0 || norm != "" {
+		t.Fatalf("expected empty when only primary port supplied, got extra=%v norm=%q err=%v", extra, norm, err)
+	}
+
+	// Reject ranges exceeding MaxQUICHopPorts.
+	if _, _, err := ParseQUICHopPorts("20000-20300", 19999); err == nil {
+		t.Fatal("expected error for > MaxQUICHopPorts range")
+	}
+	// Reject invalid range.
+	if _, _, err := ParseQUICHopPorts("20580-20530", 20530); err == nil {
+		t.Fatal("expected error for reversed range")
+	}
+}
+
+func TestParseTargetPortRange(t *testing.T) {
+	h, s, e, isRange, err := ParseTargetPortRange("amossimo.qnnn.link:20001-23001")
+	if err != nil || h != "amossimo.qnnn.link" || s != 20001 || e != 23001 || !isRange {
+		t.Fatalf("unexpected range parse: h=%q s=%d e=%d isRange=%v err=%v", h, s, e, isRange, err)
+	}
+	h, s, e, isRange, err = ParseTargetPortRange("[2001:db8::1]:20501-20510")
+	if err != nil || h != "2001:db8::1" || s != 20501 || e != 20510 || !isRange {
+		t.Fatalf("unexpected ipv6 range parse: h=%q s=%d e=%d isRange=%v err=%v", h, s, e, isRange, err)
+	}
+	h, s, e, isRange, err = ParseTargetPortRange("amossimo.qnnn.link:20501")
+	if err != nil || h != "amossimo.qnnn.link" || s != 20501 || e != 20501 || isRange {
+		t.Fatalf("unexpected single port parse: h=%q s=%d e=%d isRange=%v err=%v", h, s, e, isRange, err)
+	}
+	if _, _, _, _, err := ParseTargetPortRange("amossimo.qnnn.link:23001-20001"); err == nil {
+		t.Fatal("expected error for reversed target port range")
+	}
+}
+
+func TestExtractQUICLongHeaderSCID(t *testing.T) {
+	// Valid QUIC v1 Server Initial with 8-byte DCID and 8-byte SCID.
+	pkt := []byte{
+		0xc0, 0x00, 0x00, 0x00, 0x01,
+		0x08, 1, 2, 3, 4, 5, 6, 7, 8,
+		0x08, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18,
+		0x00, 0x00,
+	}
+	scid, ok := ExtractQUICLongHeaderSCID(pkt)
+	if !ok || string(scid) != string([]byte{0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18}) {
+		t.Fatalf("unexpected SCID extraction: ok=%v scid=%x", ok, scid)
+	}
+	// Reject short SCID (< 4 bytes) and Short Header packets.
+	shortSCID := []byte{0xc0, 0x00, 0x00, 0x00, 0x01, 0x04, 1, 2, 3, 4, 0x02, 9, 9}
+	if _, ok := ExtractQUICLongHeaderSCID(shortSCID); ok {
+		t.Fatal("expected short SCID to be rejected")
+	}
+	shortHdr := []byte{0x40, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18, 0x01, 0x02}
+	if _, ok := ExtractQUICLongHeaderSCID(shortHdr); ok {
+		t.Fatal("expected Short Header packet to be rejected")
+	}
+}

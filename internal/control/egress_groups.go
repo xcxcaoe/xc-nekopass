@@ -21,6 +21,7 @@ type nodeGroupInput struct {
 	Description           string            `json:"description"`
 	PublicAddress         string            `json:"public_address"`
 	IngressTLSPort        int               `json:"ingress_tls_port"`
+	IngressQUICHopPorts   string            `json:"ingress_quic_hop_ports"`
 	GroupKind             string            `json:"group_kind"`
 	DefaultRuleID         int64             `json:"default_rule_id"`
 	GrantAllPlans         bool              `json:"grant_all_plans"`
@@ -45,6 +46,15 @@ func (v *nodeGroupInput) normalize() error {
 	}
 	if v.IngressTLSPort < 0 || v.IngressTLSPort > 65535 {
 		return errors.New("统一 TLS 入站端口无效")
+	}
+	if v.IngressTLSPort > 0 && strings.TrimSpace(v.IngressQUICHopPorts) != "" {
+		_, normalizedHop, err := tlsinbound.ParseQUICHopPorts(v.IngressQUICHopPorts, v.IngressTLSPort)
+		if err != nil {
+			return err
+		}
+		v.IngressQUICHopPorts = normalizedHop
+	} else {
+		v.IngressQUICHopPorts = ""
 	}
 	v.GroupKind = strings.ToLower(strings.TrimSpace(v.GroupKind))
 	if v.GroupKind != "" && v.GroupKind != "ingress" && v.GroupKind != "egress" && v.GroupKind != "hybrid" {
