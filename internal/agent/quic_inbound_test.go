@@ -1,0 +1,255 @@
+package agent
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"net"
+	"path/filepath"
+	"testing"
+	"time"
+
+	pb "github.com/nekopass/nekopass/internal/protocol"
+)
+
+func buildTestQUICInitialForAgent(t *testing.T, sni string) []byte {
+	t.Helper()
+	var exts []byte
+	if sni != "" {
+		host := []byte(sni)
+		sniExt := make([]byte, 9+len(host))
+		binary.BigEndian.PutUint16(sniExt[0:2], 0)
+		binary.BigEndian.PutUint16(sniExt[2:4], uint16(5+len(host)))
+		binary.BigEndian.PutUint16(sniExt[4:6], uint16(3+len(host)))
+		sniExt[6] = 0
+		binary.BigEndian.PutUint16(sniExt[7:9], uint16(len(host)))
+		copy(sniExt[9:], host)
+		exts = append(exts, sniExt...)
+	}
+	exts = append(exts, 0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04)
+
+	body := make([]byte, 0, 128+len(exts))
+	body = append(body, 0x03, 0x03)
+	rnd := make([]byte, 32)
+	_, _ = rand.Read(rnd)
+	body = append(body, rnd...)
+	body = append(body, 0x00)
+	body = append(body, 0x00, 0x02, 0x13, 0x01)
+	body = append(body, 0x01, 0x00)
+	body = append(body, byte(len(exts)>>8), byte(len(exts)))
+	body = append(body, exts...)
+
+	hs := make([]byte, 4+len(body))
+	hs[0] = 1
+	hs[1] = byte(len(body) >> 16)
+	hs[2] = byte(len(body) >> 8)
+	hs[3] = byte(len(body))
+	copy(hs[4:], body)
+
+	dcid := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}
+	scid := []byte{0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x01}
+	frame := make([]byte, 0, 4+len(hs))
+	frame = append(frame, 0x06, 0x00, byte(0x40|(len(hs)>>8)), byte(len(hs)))
+	frame = append(frame, hs...)
+
+	pn := []byte{0x00, 0x00}
+	headerLen := 1 + 4 + 1 + len(dcid) + 1 + len(scid) + 1 + 2 + len(pn)
+	padLen := max(0, 1200-headerLen-len(frame)-16)
+	payload := append(frame, make([]byte, padLen)...)
+	payloadAndTagLen := len(pn) + len(payload) + 16
+
+	header := make([]byte, 0, headerLen)
+	header = append(header, 0xc1, 0x00, 0x00, 0x00, 0x01)
+	header = append(header, byte(len(dcid)))
+	header = append(header, dcid...)
+	header = append(header, byte(len(scid)))
+	header = append(header, scid...)
+	header = append(header, 0x00, byte(0x40|(payloadAndTagLen>>8)), byte(payloadAndTagLen))
+	header = append(header, pn...)
+
+	salt := []byte{0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a}
+	hkdfExtract := func(s, ikm []byte) []byte {
+		m := hmac.New(sha256.New, s)
+		m.Write(ikm)
+		return m.Sum(nil)
+	}
+	hkdfExpand := func(sec []byte, label string, n int) []byte {
+		fl := "tls13 " + label
+		info := make([]byte, 2+1+len(fl)+2)
+		binary.BigEndian.PutUint16(info[:2], uint16(n))
+		info[2] = byte(len(fl))
+		copy(info[3:], fl)
+		info[3+len(fl)+1] = 1
+		m := hmac.New(sha256.New, sec)
+		m.Write(info)
+		return m.Sum(nil)[:n]
+	}
+	initSec := hkdfExtract(salt, dcid)
+	cliSec := hkdfExpand(initSec, "client in", 32)
+	key := hkdfExpand(cliSec, "quic key", 16)
+	iv := hkdfExpand(cliSec, "quic iv", 12)
+	hp := hkdfExpand(cliSec, "quic hp", 16)
+
+	aesBlk, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(aesBlk)
+	ct := gcm.Seal(nil, iv, payload, header)
+
+	hpBlk, _ := aes.NewCipher(hp)
+	var mask [16]byte
+	hpBlk.Encrypt(mask[:], ct[4-len(pn):4-len(pn)+16])
+
+	out := append(append([]byte(nil), header...), ct...)
+	out[0] ^= mask[0] & 0x0f
+	pnOff := len(header) - len(pn)
+	out[pnOff] ^= mask[1]
+	out[pnOff+1] ^= mask[2]
+	return out
+}
+
+func TestQUICSharedInboundSNIRoutingAndAntiScanning(t *testing.T) {
+	// Start two local UDP echo backends representing two distinct Hysteria2/TUIC targets.
+	startTaggedEcho := func(tag string) string {
+		pc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { pc.Close() })
+		go func() {
+			buf := make([]byte, 65535)
+			for {
+				n, addr, err := pc.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				reply := append([]byte(tag+":"), buf[:n]...)
+				_, _ = pc.WriteToUDP(reply, addr)
+			}
+		}()
+		return pc.LocalAddr().String()
+	}
+
+	targetA := startTaggedEcho("BACKEND-A")
+	targetB := startTaggedEcho("BACKEND-B")
+
+	// Reserve a free UDP port for the shared QUIC inbound.
+	probeSock, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedPort := probeSock.LocalAddr().(*net.UDPAddr).Port
+	probeSock.Close()
+
+	st, err := OpenState(filepath.Join(t.TempDir(), "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := NewEngine(st, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.Close)
+
+	msg := &pb.ControlMessage{
+		Revision: 1,
+		Node: &pb.NodeConfig{
+			NodeId:                1,
+			Enabled:               true,
+			ListenHost:            "127.0.0.1",
+			DialTimeoutSeconds:    5,
+			IdleTimeoutSeconds:    60,
+			UdpIdleTimeoutSeconds: 30,
+			MaxConnections:        100,
+			TlsInboundOnly:        true,
+			TlsInbounds: []*pb.SharedTLSInbound{
+				{
+					Id:                      10,
+					Port:                    int32(sharedPort),
+					Enabled:                 true,
+					RejectEmptySni:          true,
+					Passthrough:             true,
+					MaxHandshakes:           64,
+					HandshakeTimeoutSeconds: 5,
+				},
+			},
+		},
+		Users: []*pb.UserPolicy{
+			{Id: 1, Enabled: true, QuotaUnlimited: true, QuotaEpoch: 1},
+		},
+		Rules: []*pb.Rule{
+			{Id: 101, UserId: 1, Protocol: "udp", TlsInboundId: 10, SniNames: []string{"updates.cdn-apple.com"}, Targets: []string{targetA}, Enabled: true},
+			{Id: 102, UserId: 1, Protocol: "udp", TlsInboundId: 10, SniNames: []string{"swdist.apple.com"}, Targets: []string{targetB}, Enabled: true},
+		},
+	}
+	if err := e.Apply(msg); err != nil {
+		t.Fatal(err)
+	}
+	if e.syncError != "" {
+		t.Fatalf("unexpected sync error: %s", e.syncError)
+	}
+
+	sharedAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: sharedPort}
+
+	// 1. Authorized SNI A routes to BACKEND-A and subsequent non-Initial UDP packets reuse the session.
+	cliA, err := net.DialUDP("udp", nil, sharedAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliA.Close()
+	initA := buildTestQUICInitialForAgent(t, "updates.cdn-apple.com")
+	if _, err := cliA.Write(initA); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4096)
+	_ = cliA.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := cliA.Read(buf)
+	if err != nil || !bytes.HasPrefix(buf[:n], []byte("BACKEND-A:")) {
+		t.Fatalf("expected BACKEND-A echo for updates.cdn-apple.com, got err=%v prefix=%q", err, string(buf[:min(n, 20)]))
+	}
+	// Follow-up 1-RTT short header packet must bypass SNI inspection and route directly to BACKEND-A.
+	if _, err := cliA.Write([]byte("short-header-app-data")); err != nil {
+		t.Fatal(err)
+	}
+	_ = cliA.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err = cliA.Read(buf)
+	if err != nil || string(buf[:n]) != "BACKEND-A:short-header-app-data" {
+		t.Fatalf("expected follow-up packet on BACKEND-A, got err=%v data=%q", err, string(buf[:n]))
+	}
+
+	// 2. Authorized SNI B routes to BACKEND-B on the exact same UDP port.
+	cliB, err := net.DialUDP("udp", nil, sharedAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cliB.Close()
+	if _, err := cliB.Write(buildTestQUICInitialForAgent(t, "swdist.apple.com")); err != nil {
+		t.Fatal(err)
+	}
+	_ = cliB.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err = cliB.Read(buf)
+	if err != nil || !bytes.HasPrefix(buf[:n], []byte("BACKEND-B:")) {
+		t.Fatalf("expected BACKEND-B echo for swdist.apple.com, got err=%v", err)
+	}
+
+	// 3. Anti-scanning probes (unknown SNI, empty SNI, garbage UDP probe) must be silently dropped (0 reply).
+	for _, probe := range [][]byte{
+		buildTestQUICInitialForAgent(t, "probe.gfw.test"),
+		buildTestQUICInitialForAgent(t, ""),
+		[]byte("random-udp-scanner-probe-bytes"),
+	} {
+		probeCli, err := net.DialUDP("udp", nil, sharedAddr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = probeCli.Write(probe)
+		_ = probeCli.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+		n, err := probeCli.Read(buf)
+		probeCli.Close()
+		if err == nil {
+			t.Fatalf("anti-scanning probe should be silently dropped, got %d bytes", n)
+		}
+	}
+}

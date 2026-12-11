@@ -677,7 +677,7 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(v.AllowedSNI) > 0 && !creating {
 		allow := tlsinbound.Config{AllowedSNI: v.AllowedSNI}
-		rows, qErr := tx.Query(ctx, "SELECT sni_names FROM rules WHERE ingress_group_id=$1 AND protocol='tcp' AND listen_port=0", id)
+		rows, qErr := tx.Query(ctx, "SELECT sni_names FROM rules WHERE ingress_group_id=$1 AND protocol IN ('tcp','udp') AND listen_port=0", id)
 		if qErr != nil {
 			s.dbError(w, qErr)
 			return

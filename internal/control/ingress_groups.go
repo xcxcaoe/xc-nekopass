@@ -755,22 +755,42 @@ func validateAndPrepareIngressGroupRule(ctx context.Context, tx pgx.Tx, in *Rule
 
 	if len(in.SNINames) > 0 && in.ListenPort == 0 {
 		if tlsPort < 1 || tlsPort > 65535 {
-			return errors.New("该入口组未配置统一 TLS 入站端口，请先在节点组设置统一 TLS 入站端口")
+			return errors.New("该入口组未配置统一 TLS / QUIC 入站端口，请先在节点组设置共享防扫描端口")
 		}
 		if err = ensureIngressGroupTLSInbounds(ctx, tx, in.IngressGroupID, tlsPort); err != nil {
 			return err
+		}
+		if in.Protocol == "udp" {
+			var udpPortBusy bool
+			if err = tx.QueryRow(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM node_group_members m
+					JOIN nodes n ON n.id=m.node_id AND n.ingress_enabled
+					WHERE m.group_id=$1 AND m.role<>'disabled'
+					 AND (
+					  EXISTS(SELECT 1 FROM rule_ports rp WHERE rp.node_id=m.node_id AND rp.protocol='udp' AND rp.listen_port=$3 AND COALESCE(rp.rule_id,0)<>$2)
+					  OR (n.tunnel_exit_enabled AND n.tunnel_listen_port=$3 AND n.tunnel_protocol IN ('plain_udp','dtls_udp','random_udp','tls_h3'))
+					 )
+				)
+			`, in.IngressGroupID, id, tlsPort).Scan(&udpPortBusy); err != nil {
+				return err
+			}
+			if udpPortBusy {
+				return errors.New("该入口组的共享 UDP/QUIC 端口已被组内节点的普通 UDP 规则或 UDP 隧道占用")
+			}
 		}
 		var sniConflict bool
 		if err = tx.QueryRow(ctx, `
 			SELECT EXISTS(
 				SELECT 1 FROM rules r
-				WHERE r.id<>$1 AND r.listen_port=0 AND r.protocol='tcp'
+				WHERE r.id<>$1 AND r.listen_port=0 AND r.protocol=$5
 				 AND (r.sni_names ?| $3::text[])
 				 AND (
 				  r.ingress_group_id=$2
 				  OR EXISTS(
 				   SELECT 1 FROM node_group_members m1
 				   JOIN node_group_members m2 ON m2.node_id=m1.node_id AND m2.role<>'disabled'
+				   JOIN node_groups g2 ON g2.id=m2.group_id AND g2.enabled AND g2.ingress_tls_port=$4
 				   WHERE m1.group_id=$2 AND m1.role<>'disabled' AND m2.group_id=r.ingress_group_id
 				  )
 				  OR EXISTS(
@@ -780,11 +800,11 @@ func validateAndPrepareIngressGroupRule(ctx context.Context, tx pgx.Tx, in *Rule
 				  )
 				 )
 			)
-		`, id, in.IngressGroupID, in.SNINames, tlsPort).Scan(&sniConflict); err != nil {
+		`, id, in.IngressGroupID, in.SNINames, tlsPort, in.Protocol).Scan(&sniConflict); err != nil {
 			return err
 		}
 		if sniConflict {
-			return errors.New("SNI 域名与入口组内已有规则冲突")
+			return errors.New("SNI 域名与入口组内已有同协议规则冲突")
 		}
 		return nil
 	}
@@ -831,6 +851,29 @@ func validateAndPrepareIngressGroupRule(ctx context.Context, tx pgx.Tx, in *Rule
 		}
 		if portConflict {
 			return errors.New("指定端口在入口组部分节点上已被占用")
+		}
+		if in.Protocol == "udp" {
+			var quicConflict bool
+			if err = tx.QueryRow(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM node_group_members m
+					JOIN nodes n ON n.id=m.node_id AND n.ingress_enabled
+					WHERE m.group_id=$1 AND m.role<>'disabled'
+					 AND EXISTS(
+					  SELECT 1 FROM rules r
+					  WHERE r.id<>$2 AND r.protocol='udp' AND r.listen_port=0
+					   AND (
+					    (r.tls_inbound_id IS NOT NULL AND EXISTS(SELECT 1 FROM node_tls_inbounds ti WHERE ti.id=r.tls_inbound_id AND ti.node_id=m.node_id AND ti.port=$3))
+					    OR (r.ingress_group_id IS NOT NULL AND EXISTS(SELECT 1 FROM node_group_members m2 JOIN node_groups g2 ON g2.id=m2.group_id AND g2.enabled AND g2.ingress_tls_port=$3 WHERE m2.group_id=r.ingress_group_id AND m2.node_id=m.node_id AND m2.role<>'disabled'))
+					   )
+					 )
+				)
+			`, in.IngressGroupID, id, in.ListenPort).Scan(&quicConflict); err != nil {
+				return err
+			}
+			if quicConflict {
+				return errors.New("指定端口已被入口组节点的共享 QUIC/UDP SNI 入站占用")
+			}
 		}
 	}
 	return nil
@@ -989,7 +1032,7 @@ func migrateMemberRulesToIngressGroup(ctx context.Context, tx pgx.Tx, groupID in
 			var conflictID int64
 			err = tx.QueryRow(ctx, `
 				SELECT r2.id FROM rules r2
-				WHERE r2.id <> $1 AND r2.listen_port = 0 AND r2.protocol = 'tcp'
+				WHERE r2.id <> $1 AND r2.listen_port = 0 AND r2.protocol = $5
 				 AND (r2.sni_names ?| $3::text[])
 				 AND (
 				  r2.ingress_group_id = $2
@@ -1006,7 +1049,7 @@ func migrateMemberRulesToIngressGroup(ctx context.Context, tx pgx.Tx, groupID in
 				  )
 				 )
 				ORDER BY r2.id LIMIT 1
-			`, r.id, groupID, r.sniNames, tlsPort).Scan(&conflictID)
+			`, r.id, groupID, r.sniNames, tlsPort, r.protocol).Scan(&conflictID)
 			if err == nil && conflictID > 0 {
 				return 0, fmt.Errorf("迁移规则 #%d (SNI: %s) 失败：与规则 #%d 存在相同 SNI 冲突，请先删除重复规则后再迁移", r.id, strings.Join(r.sniNames, ", "), conflictID)
 			}
@@ -1105,20 +1148,20 @@ func checkGroupMemberSNIConflicts(ctx context.Context, tx pgx.Tx, groupID int64)
 			WHERE m.group_id = $1 AND m.role <> 'disabled'
 		),
 		node_port_rules AS (
-			SELECT mn.node_id, r.id AS rule_id, r.sni_names
+			SELECT mn.node_id, r.id AS rule_id, r.protocol, r.sni_names
 			FROM member_nodes mn
 			JOIN node_tls_inbounds ti ON ti.node_id = mn.node_id AND ti.port = $2
-			JOIN rules r ON r.tls_inbound_id = ti.id AND r.protocol = 'tcp'
+			JOIN rules r ON r.tls_inbound_id = ti.id AND r.protocol IN ('tcp','udp')
 			UNION ALL
-			SELECT mn.node_id, r.id AS rule_id, r.sni_names
+			SELECT mn.node_id, r.id AS rule_id, r.protocol, r.sni_names
 			FROM member_nodes mn
 			JOIN node_group_members gm ON gm.node_id = mn.node_id AND gm.role <> 'disabled'
 			JOIN node_groups g ON g.id = gm.group_id AND g.enabled AND g.ingress_tls_port = $2
-			JOIN rules r ON r.ingress_group_id = g.id AND r.listen_port = 0 AND r.protocol = 'tcp'
+			JOIN rules r ON r.ingress_group_id = g.id AND r.listen_port = 0 AND r.protocol IN ('tcp','udp')
 		)
 		SELECT a.rule_id, b.rule_id
 		FROM node_port_rules a
-		JOIN node_port_rules b ON a.node_id = b.node_id AND a.rule_id < b.rule_id
+		JOIN node_port_rules b ON a.node_id = b.node_id AND a.protocol = b.protocol AND a.rule_id < b.rule_id
 		WHERE a.sni_names ?| ARRAY(SELECT jsonb_array_elements_text(b.sni_names))
 		ORDER BY a.rule_id, b.rule_id
 		LIMIT 1

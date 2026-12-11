@@ -47,6 +47,7 @@ type Engine struct {
 	retired          map[string]*Account
 	listeners        map[int64]*listener
 	tlsInbounds      map[int64]*tlsInboundListener
+	quicInbounds     map[int64]*quicInboundListener
 	udpListeners     map[int64]*udpListener
 	udpQueued        atomic.Int64
 	udpNonceMu       sync.Mutex
@@ -303,6 +304,7 @@ func (e *Engine) Apply(c *pb.ControlMessage) error {
 		go e.accept(l, a, count)
 	}
 	errs = append(errs, e.configureTLSInbounds(c, restartListeners)...)
+	errs = append(errs, e.configureQUICInbounds(c, restartListeners)...)
 	errs = append(errs, e.configureUDP(c)...)
 	e.syncError = strings.Join(errs, "; ")
 	if len(errs) == 0 {
@@ -661,6 +663,13 @@ func (e *Engine) Close() {
 		l.ln.Close()
 		for _, route := range l.snapshot.Load().routes {
 			route.l.cancel()
+		}
+	}
+	for _, l := range e.quicInbounds {
+		l.cancel()
+		l.conn.Close()
+		for _, route := range l.snapshot.Load().routes {
+			route.cancel()
 		}
 	}
 	for _, l := range e.udpListeners {

@@ -65,8 +65,13 @@ func TestTLSInboundManagementPermissionsClaimsAndCompatibility(t *testing.T) {
 	securityStatus(t, f.request(f.other, "rules", "POST", input), 400)
 	securityStatus(t, f.request(f.user, "rules/batch", "POST", BatchInput{IDs: []int64{rule}, Action: "disable"}), 200)
 	securityStatus(t, f.request(f.other, "rules", "POST", input), 400)
+	// Shared QUIC/UDP SNI rule can coexist with TCP rule on the same port and SNI,
+	// while duplicate UDP SNI and conflicting plain UDP port rules are rejected.
 	input.Protocol = "udp"
-	securityStatus(t, f.request(f.user, "rules", "POST", input), 400)
+	udpRule := create(f.user, input)
+	securityStatus(t, f.request(f.other, "rules", "POST", input), 400)
+	securityStatus(t, f.request(f.user, "rules", "POST", RuleInput{NodeID: node, Protocol: "udp", ListenPort: 24443, Targets: []string{"127.0.0.1:8080"}, Enabled: true}), 400)
+	securityStatus(t, f.request(f.user, "rules/batch", "POST", BatchInput{IDs: []int64{udpRule}, Action: "delete"}), 200)
 	input.Protocol = "tcp"
 	input.SNINames = []string{"deep.a.example.test"}
 	deepRule := create(f.user, input)

@@ -5,6 +5,7 @@ const props=defineProps<{form:NodeProtocolsInput;nodes:{id:number;name:string;in
 const {form:nodeForm,nodes,nodeID}=toRefs(props)
 defineEmits<{'edit-transport':[];'edit-security':[]}>()
 const transportName=computed(()=>({raw_tcp:'raw(tcp)',h2:'h2',h3:'HTTP/3',raw_udp:'raw(udp)'}[nodeForm.value.tunnel_transport]||nodeForm.value.tunnel_transport))
+const udpIngressEnabled=computed({get:()=>!nodeForm.value.deny_udp_ingress_creation,set:(allowed:boolean)=>{nodeForm.value.deny_udp_ingress_creation=!allowed}})
 watch(()=>nodeForm.value.tunnel_transport,transport=>{if(transport==='h3'){nodeForm.value.tunnel_security='tls';nodeForm.value.tls.fingerprint='off'};if(transport==='raw_udp')nodeForm.value.tls.fingerprint='off'},{immediate:true})
 </script>
 <template>
@@ -22,9 +23,9 @@ watch(()=>nodeForm.value.tunnel_transport,transport=>{if(transport==='h3'){nodeF
    <el-switch v-model="nodeForm.client_tcp_brutal_enabled" data-testid="client-tcp-brutal-enabled"/>
    <span class="field-tip switch-hint">仅在你入口安装了tcp brutal的时候再打开，并且请确保上方带宽设置正确</span>
   </el-form-item>
-  <el-form-item label="UDP 入站规则">
-   <el-checkbox v-model="nodeForm.deny_udp_ingress_creation" data-testid="deny-udp-ingress-creation">禁止用户在此节点创建 UDP 入站规则</el-checkbox>
-   <span class="field-tip">限制新增及迁入的 UDP 规则；已有规则和 UDP 出口不受影响。</span>
+  <el-form-item label="UDP 入站转发">
+   <el-checkbox v-model="udpIngressEnabled" data-testid="deny-udp-ingress-creation">允许此节点进行 UDP 入站转发（含普通 UDP 与共享 QUIC/UDP SNI）</el-checkbox>
+   <span class="field-tip">取消勾选保存后 3 秒内热更新立即停止本节点全部 UDP 转发、关闭 UDP 端口并禁止新增 UDP 规则；重新勾选保存后 3 秒内热更新自动恢复生效（不影响本机作为 UDP 出口）。</span>
   </el-form-item>
   <el-form-item v-if="nodeForm.ingress_enabled" label="允许用户选择直转">
    <el-switch v-model="nodeForm.allow_direct"/>

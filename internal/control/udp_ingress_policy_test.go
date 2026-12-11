@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	pb "github.com/nekopass/nekopass/internal/protocol"
+	"github.com/nekopass/nekopass/internal/tlsinbound"
 )
 
 func TestUDPIngressCreationPolicy(t *testing.T) {
@@ -184,4 +187,75 @@ func TestUDPIngressPolicySettingsPersistenceAndPermissions(t *testing.T) {
 	if err != nil || loaded.DenyUDPIngressCreation == nil || *loaded.DenyUDPIngressCreation {
 		t.Fatal("explicitly clearing restriction failed", err)
 	}
+}
+
+func TestUDPIngressToggleHotReloadsStreamConfig(t *testing.T) {
+	f := newSecurityFixture(t)
+	ctx := context.Background()
+	var nodeID int64
+	key := Secret()
+	if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,token_hash,token,protocol_version) VALUES($1,$2,$3,$4) RETURNING id", "udp-hot-"+Secret()[:6], Hash(key), key, pb.QUICInboundVersion).Scan(&nodeID); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		f.p.Exec(ctx, "DELETE FROM rules WHERE user_id=$1", f.user)
+		f.p.Exec(ctx, "DELETE FROM nodes WHERE id=$1", nodeID)
+	}()
+	testAuthorize(t, f.p, f.user, nodeID)
+
+	cfg := tlsinbound.DefaultConfig()
+	cfg.Name = "shared-quic"
+	cfg.Port = 24530
+	w := f.request(f.admin, fmt.Sprintf("admin/nodes/%d/tls-inbounds", nodeID), "PUT", map[string]any{"config": cfg})
+	securityStatus(t, w, 200)
+	var inbound struct{ ID int64 }
+	_ = json.Unmarshal(w.Body.Bytes(), &inbound)
+
+	create := func(in RuleInput) int64 {
+		t.Helper()
+		res := f.request(f.user, "rules", "POST", in)
+		securityStatus(t, res, 200)
+		var out struct{ ID int64 }
+		_ = json.Unmarshal(res.Body.Bytes(), &out)
+		return out.ID
+	}
+	plainUDP := create(RuleInput{NodeID: nodeID, Protocol: "udp", ListenPort: 24531, Targets: []string{"127.0.0.1:5353"}, Enabled: true})
+	quicUDP := create(RuleInput{NodeID: nodeID, Protocol: "udp", TLSInboundID: inbound.ID, SNINames: []string{"updates.cdn-apple.com"}, Targets: []string{"127.0.0.1:20501"}, Enabled: true})
+	tcpRule := create(RuleInput{NodeID: nodeID, Protocol: "tcp", TLSInboundID: inbound.ID, SNINames: []string{"updates.cdn-apple.com"}, Targets: []string{"127.0.0.1:8443"}, Enabled: true})
+
+	stream := &StreamServer{Server: f.s}
+	instanceID := "instance-" + Secret()[:16]
+	checkStates := func(wantUDP, wantTCP bool) {
+		t.Helper()
+		msg, err := stream.exchange(ctx, f.p, nodeID, &pb.AgentMessage{ProtocolVersion: pb.QUICInboundVersion, InstanceId: instanceID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[int64]bool{}
+		for _, r := range msg.Rules {
+			got[r.Id] = r.Enabled
+		}
+		if got[plainUDP] != wantUDP || got[quicUDP] != wantUDP || got[tcpRule] != wantTCP {
+			t.Fatalf("unexpected enabled map: plainUDP=%v quicUDP=%v tcp=%v (want udp=%v tcp=%v)", got[plainUDP], got[quicUDP], got[tcpRule], wantUDP, wantTCP)
+		}
+	}
+
+	// Default allowed: both UDP rules and TCP rule are enabled.
+	checkStates(true, true)
+
+	// Uncheck UDP ingress forwarding: both UDP rules immediately turn off while TCP remains enabled.
+	v, _, err := loadNodeInput(ctx, f.p, nodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deny := true
+	v.DenyUDPIngressCreation = &deny
+	securityStatus(t, f.request(f.admin, fmt.Sprintf("admin/nodes/%d", nodeID), "PUT", v), 200)
+	checkStates(false, true)
+
+	// Re-check UDP ingress forwarding: both UDP rules immediately turn back on.
+	deny = false
+	v.DenyUDPIngressCreation = &deny
+	securityStatus(t, f.request(f.admin, fmt.Sprintf("admin/nodes/%d", nodeID), "PUT", v), 200)
+	checkStates(true, true)
 }

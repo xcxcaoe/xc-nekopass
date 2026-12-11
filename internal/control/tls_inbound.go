@@ -346,6 +346,24 @@ func validateTLSRule(ctx context.Context, tx pgx.Tx, in *RuleInput, id int64) er
 		if only && in.Protocol == "tcp" {
 			return errors.New("此入口仅允许共享 TLS 入站规则")
 		}
+		if in.Protocol == "udp" && in.ListenPort > 0 {
+			var quicConflict bool
+			if err := tx.QueryRow(ctx, `
+				SELECT EXISTS(
+					SELECT 1 FROM rules r
+					WHERE r.id<>$1 AND r.protocol='udp' AND r.listen_port=0
+					 AND (
+					  (r.tls_inbound_id IS NOT NULL AND EXISTS(SELECT 1 FROM node_tls_inbounds ti WHERE ti.id=r.tls_inbound_id AND ti.node_id=$2 AND ti.port=$3))
+					  OR (r.ingress_group_id IS NOT NULL AND EXISTS(SELECT 1 FROM node_group_members m JOIN node_groups g ON g.id=m.group_id AND g.enabled AND g.ingress_tls_port=$3 WHERE m.group_id=r.ingress_group_id AND m.node_id=$2 AND m.role<>'disabled'))
+					 )
+				)
+			`, id, in.NodeID, in.ListenPort).Scan(&quicConflict); err != nil {
+				return err
+			}
+			if quicConflict {
+				return errors.New("监听端口已被当前节点的共享 QUIC/UDP SNI 入站占用")
+			}
+		}
 		return nil
 	}
 	var raw []byte
@@ -365,12 +383,30 @@ func validateTLSRule(ctx context.Context, tx pgx.Tx, in *RuleInput, id int64) er
 		}
 
 	}
+	if in.Protocol == "udp" && cfg.Port > 0 {
+		var udpPortBusy bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS(
+				SELECT 1 FROM rule_ports rp
+				WHERE rp.node_id=$1 AND rp.protocol='udp' AND rp.listen_port=$2 AND COALESCE(rp.rule_id,0)<>$3
+			) OR EXISTS(
+				SELECT 1 FROM nodes n
+				WHERE n.id=$1 AND n.tunnel_exit_enabled AND n.tunnel_listen_port=$2
+				 AND n.tunnel_protocol IN ('plain_udp','dtls_udp','random_udp','tls_h3')
+			)
+		`, in.NodeID, cfg.Port, id).Scan(&udpPortBusy); err != nil {
+			return err
+		}
+		if udpPortBusy {
+			return errors.New("该共享入口的 UDP 端口已被普通 UDP 转发规则或 UDP 隧道占用")
+		}
+	}
 	if len(in.SNINames) > 0 && cfg.Port > 0 {
 		var conflict bool
 		if err := tx.QueryRow(ctx, `
 			SELECT EXISTS(
 				SELECT 1 FROM rules r
-				WHERE r.id<>$1 AND r.protocol='tcp' AND (r.sni_names ?| $3::text[])
+				WHERE r.id<>$1 AND r.protocol=$5 AND (r.sni_names ?| $3::text[])
 				 AND (
 				  (r.tls_inbound_id IS NOT NULL AND EXISTS(
 				   SELECT 1 FROM node_tls_inbounds ti WHERE ti.id=r.tls_inbound_id AND ti.node_id=$2 AND ti.port=$4
@@ -382,11 +418,11 @@ func validateTLSRule(ctx context.Context, tx pgx.Tx, in *RuleInput, id int64) er
 				  ))
 				 )
 			)
-		`, id, in.NodeID, in.SNINames, cfg.Port).Scan(&conflict); err != nil {
+		`, id, in.NodeID, in.SNINames, cfg.Port, in.Protocol).Scan(&conflict); err != nil {
 			return err
 		}
 		if conflict {
-			return errors.New("SNI 域名与当前节点或所属入口负载组已有规则冲突")
+			return errors.New("SNI 域名与当前节点或所属入口负载组已有同协议规则冲突")
 		}
 	}
 	return nil

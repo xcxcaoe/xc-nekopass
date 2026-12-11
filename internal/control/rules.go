@@ -70,8 +70,8 @@ func (in *RuleInput) normalize() error {
 	}
 	isGroupTLS := in.IngressGroupID != 0 && len(in.SNINames) > 0 && in.ListenPort == 0
 	if in.TLSInboundID != 0 || isGroupTLS {
-		if in.Protocol != "tcp" {
-			return errors.New("TLS 入站仅支持 TCP")
+		if in.Protocol != "tcp" && in.Protocol != "udp" {
+			return errors.New("共享 TLS / QUIC 入站仅支持 TCP 或 UDP")
 		}
 		var err error
 		in.SNINames, err = tlsinbound.Names(in.SNINames)
@@ -79,7 +79,7 @@ func (in *RuleInput) normalize() error {
 			return err
 		}
 		if in.OriginTLS.Enabled || len(in.TLSALPN) != 0 {
-			return errors.New("共享 TLS 入站只按 SNI 透传，不支持回源 TLS 或入站 ALPN 设置")
+			return errors.New("共享 TLS / QUIC 入站只按 SNI 透传，不支持回源 TLS 或入站 ALPN 设置")
 		}
 		in.OriginTLS = tlsinbound.OriginTLS{}
 		in.TLSALPN = []string{}
@@ -407,9 +407,12 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
  WHEN r.ingress_group_id IS NOT NULL AND (igc.online_count=0 OR (en.id IS NOT NULL AND (en.last_seen IS NULL OR en.last_seen<now()-interval '12 seconds'))) THEN 'offline'
  WHEN r.node_id IS NOT NULL AND (n.last_seen IS NULL OR n.last_seen<now()-interval '12 seconds' OR (en.id IS NOT NULL AND (en.last_seen IS NULL OR en.last_seen<now()-interval '12 seconds'))) THEN 'offline'
  WHEN $3 AND ((r.node_id IS NOT NULL AND n.protocol_version<14) OR (r.ingress_group_id IS NOT NULL AND igc.min_proto<14) OR (en.id IS NOT NULL AND en.protocol_version<14)) THEN 'upgrade_required'
- WHEN r.node_id IS NOT NULL AND ((r.tls_inbound_id IS NOT NULL AND n.protocol_version<21) OR (r.origin_tls->>'enabled'='true' AND n.protocol_version<20)) THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND ((r.tls_inbound_id IS NOT NULL AND n.protocol_version<21) OR (r.tls_inbound_id IS NOT NULL AND r.protocol='udp' AND n.protocol_version<$6) OR (r.origin_tls->>'enabled'='true' AND n.protocol_version<20)) THEN 'upgrade_required'
+ WHEN r.ingress_group_id IS NOT NULL AND r.listen_port=0 AND r.protocol='udp' AND igc.min_proto<$6 THEN 'upgrade_required'
+ WHEN r.node_id IS NOT NULL AND r.protocol='udp' AND n.deny_udp_ingress_creation THEN 'udp_disabled'
+ WHEN r.ingress_group_id IS NOT NULL AND r.protocol='udp' AND igc.udp_allowed_count=0 THEN 'udp_disabled'
  WHEN r.node_id IS NOT NULL AND r.tls_inbound_id IS NULL AND n.tls_inbound_only AND r.protocol='tcp' THEN 'tls_required'
- WHEN r.ingress_group_id IS NOT NULL AND r.listen_port=0 AND ig.ingress_tls_port=0 AND r.protocol='tcp' THEN 'tls_required'
+ WHEN r.ingress_group_id IS NOT NULL AND r.listen_port=0 AND ig.ingress_tls_port=0 AND r.protocol IN ('tcp','udp') THEN 'tls_required'
  WHEN r.tls_inbound_id IS NOT NULL AND ti.config->>'enabled'<>'true' THEN 'inbound_disabled'
  WHEN (r.proxy_accept<>'off' OR ti.config->>'proxy_accept'='auto') AND $4 THEN 'proxy_untrusted'
  WHEN r.node_id IS NOT NULL AND en.tunnel_protocol='tls_tcp' AND en.tls_config->>'padding_enabled'='true' AND (n.protocol_version<23 OR en.protocol_version<23) THEN 'upgrade_required'
@@ -440,6 +443,7 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
  LEFT JOIN LATERAL (
   SELECT count(*) AS usable_count,
    count(*) FILTER(WHERE mn.last_seen>now()-interval '12 seconds') AS online_count,
+   count(*) FILTER(WHERE NOT mn.deny_udp_ingress_creation) AS udp_allowed_count,
    COALESCE(MIN(mn.protocol_version),0) AS min_proto,
    COALESCE(MIN(mn.ingress_rate),0) AS min_ingress_rate,
    COALESCE(BOOL_OR(mn.sync_error<>''),false) AS has_sync_error,
@@ -468,7 +472,7 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
    FROM rule_outbound_routes o JOIN nodes x ON x.id=o.egress_node_id WHERE r.egress_group_id IS NOT NULL AND o.rule_id=r.id
   ) c
  ) gc ON true
- WHERE $1 OR r.user_id=$2 ORDER BY r.id DESC`, u.IsAdmin, u.ID, len(settings.TargetDenyCIDRs) > 0, len(settings.ProxyTrustedCIDRs) == 0, pb.EncryptedTunnelVersion)
+ WHERE $1 OR r.user_id=$2 ORDER BY r.id DESC`, u.IsAdmin, u.ID, len(settings.TargetDenyCIDRs) > 0, len(settings.ProxyTrustedCIDRs) == 0, pb.EncryptedTunnelVersion, pb.QUICInboundVersion)
 	if e != nil {
 		s.dbError(w, e)
 		return

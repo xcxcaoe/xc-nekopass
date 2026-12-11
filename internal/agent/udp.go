@@ -101,7 +101,7 @@ func (e *Engine) configureUDP(c *pb.ControlMessage) []string {
 	wanted := map[int64]*pb.Rule{}
 	for _, r := range c.Rules {
 		a := e.users[r.UserId]
-		if networkIncludes(r.Protocol, "udp") && r.Enabled && a != nil && a.valid() && (c.Node == nil && e.maxConnections.Load() > 0 || c.Node != nil && c.Node.Enabled) {
+		if r.TlsInboundId == 0 && networkIncludes(r.Protocol, "udp") && r.Enabled && a != nil && a.valid() && (c.Node == nil && e.maxConnections.Load() > 0 || c.Node != nil && c.Node.Enabled) {
 			wanted[r.Id] = r
 		}
 	}
