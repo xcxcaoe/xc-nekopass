@@ -143,7 +143,7 @@ def main():
         node=api(client,'admin/nodes',{'name':'panel-install-node'})
         command=api(client,'admin/nodes/'+str(node['id'])+'/install-command',{})
         import shlex
-        connection_args=shlex.split(command['command'].split(' && bash nekopass-install-agent.sh ',1)[1])
+        connection_args=shlex.split(command['command'].split(' && sh nekopass-install-agent.sh ',1)[1])
         # Use a private, verified HTTPS fixture for downloads, not a public OSS.
         handler=functools.partial(Quiet,directory=str(ROOT/'downloads'))
         server=http.server.ThreadingHTTPServer(('127.0.0.1',28443),handler)

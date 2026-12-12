@@ -9,7 +9,7 @@ import (
 //go:embed assets/tune-network.sh
 var embeddedNetworkTuneScript string
 
-const networkTuneScriptVersion = "1.0.0"
+const networkTuneScriptVersion = "1.1.0"
 
 func (s *Server) networkTuneBaseURL(r *http.Request) string {
 	v, err := s.readSettings(r.Context())
@@ -49,7 +49,7 @@ func buildNetworkTuneCommand(scriptURL string, mode string, dryRun bool, restart
 		argStr = " -s -- " + strings.Join(args, " ")
 	}
 	q := shellQuote(scriptURL)
-	return "curl -fsSL " + q + " | sudo bash" + argStr
+	return "curl -fsSL " + q + " | sh" + argStr
 }
 
 func (s *Server) networkTuneScript(w http.ResponseWriter, r *http.Request) {

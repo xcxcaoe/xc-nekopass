@@ -25,22 +25,22 @@
 
 ```bash
 # 通用自适应（TCP + UDP）
-curl -fsSL 'https://panel.example.com/tune-network.sh' | sudo bash -s -- --mode=auto
+curl -fsSL 'https://panel.example.com/tune-network.sh' | sh -s -- --mode=auto
 
 # 纯 TCP 入口机加速
-curl -fsSL 'https://panel.example.com/tune-network.sh' | sudo bash -s -- --mode=tcp
+curl -fsSL 'https://panel.example.com/tune-network.sh' | sh -s -- --mode=tcp
 
 # 纯 UDP / QUIC 入口机或落地机加速
-curl -fsSL 'https://panel.example.com/tune-network.sh' | sudo bash -s -- --mode=udp
+curl -fsSL 'https://panel.example.com/tune-network.sh' | sh -s -- --mode=udp
 
 # 仅检测硬件并预览参数（不修改系统）
-curl -fsSL 'https://panel.example.com/tune-network.sh' | sudo bash -s -- --mode=auto --dry-run
+curl -fsSL 'https://panel.example.com/tune-network.sh' | sh -s -- --mode=auto --dry-run
 
 # 一键回滚至调优前状态
-curl -fsSL 'https://panel.example.com/tune-network.sh' | sudo bash -s -- --rollback
+curl -fsSL 'https://panel.example.com/tune-network.sh' | sh -s -- --rollback
 ```
 
-> 若系统未预装 `curl`，可在弹窗勾选「使用 `wget` 替代 `curl`」，或在弹窗底部点击「下载脚本 (.sh)」手动上传执行。
+> 脚本采用纯 POSIX `sh` 编写，同时兼容 Debian / Ubuntu / CentOS（systemd）与 Alpine Linux（OpenRC）。若系统未预装 `curl`，可在弹窗勾选「使用 `wget` 替代 `curl`」，或在弹窗底部点击「下载脚本 (.sh)」手动上传执行。
 
 ## 四档内存自适应策略
 

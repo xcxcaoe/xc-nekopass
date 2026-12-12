@@ -1,5 +1,17 @@
-#!/usr/bin/env bash
-# Nekopass native systemd installer. No containers and no remote shell evaluation.
+#!/bin/sh
+# Nekopass native installer (Linux systemd & Alpine OpenRC). No containers and no remote shell evaluation.
+if [ -z "${BASH_VERSION:-}" ]; then
+ if ! command -v bash >/dev/null 2>&1; then
+  if [ "$(id -u)" -eq 0 ] && command -v apk >/dev/null 2>&1; then
+   printf '[nekopass] Installing bash on Alpine Linux...\n'
+   apk add --no-cache bash >/dev/null || exit 1
+  else
+   printf '[nekopass] ERROR: bash is required; install bash (e.g. apk add --no-cache bash) and re-run\n' >&2
+   exit 1
+  fi
+ fi
+ exec bash "$0" "$@"
+fi
 set -Eeuo pipefail
 umask 077
 
@@ -14,22 +26,23 @@ DOWNLOAD_BASE='https://github.com/xcxcaoe/xc-nekopass/releases/download'
 VERSION='v0.20.4'; ARCH='auto'; BINARY_URL=''
 SERVICE='nekopass-agent'
 NO_START=0; DRY_RUN=0; WORK=''; CHANGED=0; WAS_ACTIVE=0; WAS_ENABLED=0; STATE_BACKUP=''; RESET_STATE=0
+INIT_SYSTEM=''
 usage() {
  cat <<'HELP'
-Nekopass Agent installer (Linux + systemd, run as root)
+Nekopass Agent installer (Linux systemd & Alpine OpenRC, run as root)
 
 Direct mode:
-  bash install-agent.sh -s https://panel.example.com:9443 -t NODE_TOKEN \
+  sh install-agent.sh -s https://panel.example.com:9443 -t NODE_TOKEN \
     -d https://github.com/xcxcaoe/xc-nekopass/releases/download -v v0.20.4
 
-Legacy installation credential (compatibility only):
-  bash install-agent.sh -p https://panel.example.com -i INSTALL_TOKEN
+Legacy / group installation credential:
+  sh install-agent.sh -p https://panel.example.com -i INSTALL_TOKEN
 
   -s, --server URL             https://host:port for public TLS; http://host:port for test h2c
   -t, --token TOKEN            Node token, never a global management API key
       --token-file PATH       Read node token from a file
-  -p, --panel-url URL          Legacy install-token API root; unused with --server/--token
-  -i, --install-token TOKEN    One-time node-specific installation credential
+  -p, --panel-url URL          Install-token API root; unused with --server/--token
+  -i, --install-token TOKEN    Node or ingress-group installation credential
   -d, --download-base URL      HTTPS release directory
   -v, --version VERSION        Release directory name; default v0.20.4
   -a, --arch ARCH              auto, amd64 or arm64
@@ -43,6 +56,7 @@ New hosts install normally; existing services overwrite the binary and agent.env
 Supplied --server/--token values replace old connection settings. Local accounting
 state is retained when using the same credentials. No bandwidth/port/resource flags are needed:
 those settings are delivered by the control panel.
+Supports Debian/Ubuntu/RHEL (systemd) and Alpine Linux (OpenRC).
 The release installer also installs the service menu: nekopassctl
 HELP
 }
@@ -80,21 +94,101 @@ if ((DRY_RUN)); then
  exit 0
 fi
 [[ $(id -u) -eq 0 ]] || die 'Run this script as root'
-command -v systemctl >/dev/null && [[ -d /run/systemd/system ]] || die 'A running systemd host is required'
-if ! command -v curl >/dev/null || ! command -v python3 >/dev/null; then
+
+if command -v systemctl >/dev/null 2>&1 && [[ -d /run/systemd/system ]]; then
+ INIT_SYSTEM='systemd'
+elif command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1; then
+ INIT_SYSTEM='openrc'
+else
+ die 'A running systemd or OpenRC (Alpine Linux) host is required'
+fi
+log "Detected init system: $INIT_SYSTEM"
+
+svc_is_active() {
+ if [[ "$INIT_SYSTEM" == systemd ]]; then
+  systemctl is-active --quiet "$1"
+ else
+  rc-service "$1" status >/dev/null 2>&1
+ fi
+}
+svc_is_enabled() {
+ if [[ "$INIT_SYSTEM" == systemd ]]; then
+  systemctl is-enabled --quiet "$1" 2>/dev/null
+ else
+  rc-update show default 2>/dev/null | awk '{print $1}' | grep -qx "$1"
+ fi
+}
+svc_stop() {
+ if [[ "$INIT_SYSTEM" == systemd ]]; then
+  systemctl stop "$1" >/dev/null 2>&1 || true
+ else
+  rc-service "$1" stop >/dev/null 2>&1 || true
+ fi
+}
+svc_start() {
+ if [[ "$INIT_SYSTEM" == systemd ]]; then
+  systemctl start "$1"
+ else
+  rc-service "$1" start
+ fi
+}
+svc_restart() {
+ if [[ "$INIT_SYSTEM" == systemd ]]; then
+  systemctl restart "$1"
+ else
+  rc-service "$1" restart
+ fi
+}
+svc_enable() {
+ if [[ "$INIT_SYSTEM" == systemd ]]; then
+  systemctl enable "$1" >/dev/null
+ else
+  rc-update add "$1" default >/dev/null 2>&1 || true
+ fi
+}
+svc_disable() {
+ if [[ "$INIT_SYSTEM" == systemd ]]; then
+  systemctl disable "$1" >/dev/null 2>&1 || true
+ else
+  rc-update del "$1" default >/dev/null 2>&1 || true
+ fi
+}
+svc_reload() {
+ if [[ "$INIT_SYSTEM" == systemd ]]; then
+  systemctl daemon-reload >/dev/null 2>&1 || true
+ fi
+}
+
+NEED_DEPS=0
+if ! command -v curl >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1 || ! realpath -m / >/dev/null 2>&1; then
+ NEED_DEPS=1
+fi
+if [[ "$INIT_SYSTEM" == openrc ]] && ! command -v setcap >/dev/null 2>&1; then
+ NEED_DEPS=1
+fi
+if ((NEED_DEPS)); then
  log 'Installing curl, CA certificates, Python 3 and core utilities'
- if command -v apt-get >/dev/null; then export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y curl ca-certificates python3 coreutils
- elif command -v dnf >/dev/null; then dnf install -y curl ca-certificates python3 coreutils
- elif command -v yum >/dev/null; then yum install -y curl ca-certificates python3 coreutils
+ if command -v apt-get >/dev/null 2>&1; then export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y curl ca-certificates python3 coreutils
+ elif command -v dnf >/dev/null 2>&1; then dnf install -y curl ca-certificates python3 coreutils
+ elif command -v yum >/dev/null 2>&1; then yum install -y curl ca-certificates python3 coreutils
+ elif command -v apk >/dev/null 2>&1; then apk add --no-cache bash curl ca-certificates python3 coreutils libcap openrc
  else die 'Install curl, ca-certificates, python3 and coreutils first'; fi
 fi
+
 if [[ "$SERVICE" == nekopass-agent ]]; then
  BIN=/opt/nekopass/bin/nekopass-agent; CONFIG_DIR=/etc/nekopass
 else
  BIN="/opt/$SERVICE/bin/nekopass-agent"; CONFIG_DIR="/etc/$SERVICE"
 fi
-ENV_FILE="$CONFIG_DIR/agent.env"; STATE_DIR="/var/lib/$SERVICE"; UNIT="/etc/systemd/system/$SERVICE.service"
-for target in "$(dirname "$BIN")" "$CONFIG_DIR" "$STATE_DIR" /etc/systemd/system; do
+ENV_FILE="$CONFIG_DIR/agent.env"; STATE_DIR="/var/lib/$SERVICE"
+if [[ "$INIT_SYSTEM" == systemd ]]; then
+ UNIT="/etc/systemd/system/$SERVICE.service"
+ UNIT_DIR="/etc/systemd/system"
+else
+ UNIT="/etc/init.d/$SERVICE"
+ UNIT_DIR="/etc/init.d"
+fi
+for target in "$(dirname "$BIN")" "$CONFIG_DIR" "$STATE_DIR" "$UNIT_DIR"; do
  [[ "$(realpath -m "$target")" == "$target" ]] || die "Refusing symlinked installation directory: $target"
 done
 for target in "$BIN" "$ENV_FILE" "$UNIT"; do [[ ! -L "$target" ]] || die "Refusing symlink: $target"; done
@@ -119,11 +213,11 @@ cleanup() {
  trap - EXIT
  if ((status != 0 && CHANGED)); then
   log 'Installation failed; stopping the service'
-  systemctl stop "$SERVICE" >/dev/null 2>&1 || true
+  svc_stop "$SERVICE"
   if [[ ! -f "$WORK/backup-env" ]]; then
    # The Agent may already have registered its durable identity. Keep its
    # credentials alongside that state so a fresh command can safely retry.
-   systemctl disable "$SERVICE" >/dev/null 2>&1 || true
+   svc_disable "$SERVICE"
    log "New installation files retained at $CONFIG_DIR; retry without deleting state."
    rm -rf -- "$WORK"
    exit "$status"
@@ -139,9 +233,9 @@ cleanup() {
    case "$key" in binary) dest=$BIN;; env) dest=$ENV_FILE;; unit) dest=$UNIT;; esac
    if [[ -f "$WORK/backup-$key" ]]; then cp -p "$WORK/backup-$key" "$dest"; else rm -f -- "$dest"; fi
   done
-  systemctl daemon-reload >/dev/null 2>&1 || true
-  if ((WAS_ENABLED)); then systemctl enable "$SERVICE" >/dev/null 2>&1 || true; else systemctl disable "$SERVICE" >/dev/null 2>&1 || true; fi
-  if ((WAS_ACTIVE)); then systemctl start "$SERVICE" >/dev/null 2>&1 || true; fi
+  svc_reload
+  if ((WAS_ENABLED)); then svc_enable "$SERVICE" || true; else svc_disable "$SERVICE"; fi
+  if ((WAS_ACTIVE)); then svc_start "$SERVICE" >/dev/null 2>&1 || true; fi
  fi
  rm -rf -- "$WORK"
  exit "$status"
@@ -248,16 +342,25 @@ REPORTED_VERSION=$(awk '{print $2}' "$WORK/version-check")
 [[ "$REPORTED_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Unexpected release version'
 [[ "$VERSION" == latest || "$VERSION" == "$REPORTED_VERSION" ]] || die 'Downloaded binary version mismatch'
 VERSION=$REPORTED_VERSION
-id -u "$SERVICE" >/dev/null 2>&1 || useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin "$SERVICE"
+if ! id -u "$SERVICE" >/dev/null 2>&1; then
+ if command -v useradd >/dev/null 2>&1; then
+  useradd --system --user-group --home-dir /nonexistent --shell /usr/sbin/nologin "$SERVICE"
+ elif command -v adduser >/dev/null 2>&1; then
+  addgroup -S "$SERVICE" 2>/dev/null || true
+  adduser -S -D -H -s /sbin/nologin -G "$SERVICE" "$SERVICE"
+ else
+  die "Cannot create service account $SERVICE"
+ fi
+fi
 install -d -m 755 "$(dirname "$BIN")" "$CONFIG_DIR"
 for key in binary env unit; do
  case "$key" in binary) src=$BIN;; env) src=$ENV_FILE;; unit) src=$UNIT;; esac
  [[ ! -f "$src" ]] || cp -p "$src" "$WORK/backup-$key"
 done
-if systemctl is-active --quiet "$SERVICE"; then WAS_ACTIVE=1; fi
-if systemctl is-enabled --quiet "$SERVICE" 2>/dev/null; then WAS_ENABLED=1; fi
+if svc_is_active "$SERVICE"; then WAS_ACTIVE=1; fi
+if svc_is_enabled "$SERVICE"; then WAS_ENABLED=1; fi
 CHANGED=1
-systemctl stop "$SERVICE" 2>/dev/null || true
+svc_stop "$SERVICE"
 if ((RESET_STATE)); then
  STATE_BACKUP="$STATE_DIR/state.db.before-reconfigure-$(date +%Y%m%d%H%M%S)-$$"
  mv -- "$STATE_DIR/state.db" "$STATE_BACKUP"
@@ -266,7 +369,10 @@ fi
 install -m 755 "$WORK/agent" "$BIN"
 printf 'NEKOPASS_SERVER=%s\nNEKOPASS_NODE_TOKEN=%s\n' "$SERVER" "$TOKEN" > "$WORK/agent.env"
 install -m 600 "$WORK/agent.env" "$ENV_FILE"
-cat > "$WORK/agent.service" <<UNIT
+install -m 755 "$WORK/nekopass-update" "$(dirname "$BIN")/nekopass-update"
+
+if [[ "$INIT_SYSTEM" == systemd ]]; then
+ cat > "$WORK/agent.service" <<UNIT
 [Unit]
 Description=Nekopass TCP forwarding agent
 After=network-online.target
@@ -296,9 +402,8 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 UNIT
-install -m 644 "$WORK/agent.service" "$UNIT"
-install -m 755 "$WORK/nekopass-update" "$(dirname "$BIN")/nekopass-update"
-cat > "$WORK/update.service" <<UNIT
+ install -m 644 "$WORK/agent.service" "$UNIT"
+ cat > "$WORK/update.service" <<UNIT
 [Unit]
 Description=Nekopass Agent release updater
 [Service]
@@ -312,7 +417,7 @@ ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=$(dirname "$(dirname "$BIN")") $STATE_DIR /run/lock
 UNIT
-cat > "$WORK/update.path" <<UNIT
+ cat > "$WORK/update.path" <<UNIT
 [Unit]
 Description=Watch Nekopass Agent update requests
 [Path]
@@ -321,15 +426,94 @@ Unit=$SERVICE-update.service
 [Install]
 WantedBy=multi-user.target
 UNIT
-install -m 644 "$WORK/update.service" "/etc/systemd/system/$SERVICE-update.service"
-install -m 644 "$WORK/update.path" "/etc/systemd/system/$SERVICE-update.path"
-systemctl daemon-reload
-systemctl enable --now "$SERVICE-update.path" >/dev/null
+ install -m 644 "$WORK/update.service" "/etc/systemd/system/$SERVICE-update.service"
+ install -m 644 "$WORK/update.path" "/etc/systemd/system/$SERVICE-update.path"
+ systemctl daemon-reload
+ systemctl enable --now "$SERVICE-update.path" >/dev/null
+else
+ install -d -m 700 "$STATE_DIR"
+ install -d -m 755 /run/lock /var/log
+ RUN_USER="$SERVICE"
+ RUN_GROUP="$SERVICE"
+ if command -v setcap >/dev/null 2>&1 && setcap 'cap_net_bind_service,cap_net_raw=+ep' "$BIN" >/dev/null 2>&1; then
+  chown -R "$SERVICE:$SERVICE" "$STATE_DIR"
+  chown "root:$SERVICE" "$ENV_FILE"
+  chmod 640 "$ENV_FILE"
+ else
+  RUN_USER='root'
+  RUN_GROUP='root'
+  chown -R "$SERVICE:$SERVICE" "$STATE_DIR" 2>/dev/null || true
+  log 'setcap unavailable in this environment; OpenRC service will run as root to allow low-port binding.'
+ fi
+ cat > "$WORK/agent.openrc" <<OPENRC
+#!/sbin/openrc-run
+name="$SERVICE"
+description="Nekopass forwarding agent"
+supervisor="supervise-daemon"
+command="$BIN"
+command_args="-state $STATE_DIR/state.db"
+command_user="${RUN_USER}:${RUN_GROUP}"
+respawn_delay=3
+respawn_max=0
+rc_ulimit="-n 1048576"
+output_log="/var/log/${SERVICE}.log"
+error_log="/var/log/${SERVICE}.log"
+
+depend() {
+ need net
+ after firewall
+}
+
+start_pre() {
+ if [ ! -f "$ENV_FILE" ]; then
+  eerror "Missing configuration file: $ENV_FILE"
+  return 1
+ fi
+ mkdir -p "$STATE_DIR"
+ chown "${RUN_USER}:${RUN_GROUP}" "$STATE_DIR" 2>/dev/null || true
+ chmod 700 "$STATE_DIR"
+ set -a
+ . "$ENV_FILE"
+ set +a
+ export NEKOPASS_SERVER NEKOPASS_NODE_TOKEN
+}
+OPENRC
+ install -m 755 "$WORK/agent.openrc" "$UNIT"
+
+ # Lightweight OpenRC updater watcher so panel one-click updates also work on Alpine.
+ cat > "$WORK/update-watcher.sh" <<WATCHER
+#!/bin/sh
+while true; do
+ if [ -f "$STATE_DIR/update-request.json" ]; then
+  "$(dirname "$BIN")/nekopass-update" --service "$SERVICE" --request || true
+ fi
+ sleep 3
+done
+WATCHER
+ install -m 755 "$WORK/update-watcher.sh" "$(dirname "$BIN")/nekopass-update-watcher"
+ cat > "$WORK/update.openrc" <<OPENRC_UPD
+#!/sbin/openrc-run
+name="${SERVICE}-update"
+description="Nekopass Agent release updater watcher"
+supervisor="supervise-daemon"
+command="$(dirname "$BIN")/nekopass-update-watcher"
+respawn_delay=5
+respawn_max=0
+
+depend() {
+ need net
+}
+OPENRC_UPD
+ install -m 755 "$WORK/update.openrc" "/etc/init.d/${SERVICE}-update"
+ rc-update add "${SERVICE}-update" default >/dev/null 2>&1 || true
+ rc-service "${SERVICE}-update" restart >/dev/null 2>&1 || true
+fi
+
 if ((!NO_START)); then
- systemctl enable "$SERVICE" >/dev/null
- systemctl restart "$SERVICE"
+ svc_enable "$SERVICE"
+ svc_restart "$SERVICE"
  sleep 2
- systemctl is-active --quiet "$SERVICE" || die 'Agent failed to start; previous installation will be restored'
+ svc_is_active "$SERVICE" || die 'Agent failed to start; previous installation will be restored'
 fi
 if [[ -f "$WORK/nekopassctl" ]]; then
  bash -n "$WORK/nekopassctl"
@@ -338,6 +522,11 @@ if [[ -f "$WORK/nekopassctl" ]]; then
  log 'Service menu installed. Run: nekopassctl'
 fi
 CHANGED=0
-log "Installed $VERSION. Configuration: $ENV_FILE"
-log "State preserved at $STATE_DIR. Check: journalctl -u $SERVICE -n 50 --no-pager"
-if ((NO_START)); then log "Files installed only. Start with: systemctl enable --now $SERVICE";else log 'Service running. Confirm the node is online and synchronized in the panel.';fi
+log "Installed $VERSION ($INIT_SYSTEM). Configuration: $ENV_FILE"
+if [[ "$INIT_SYSTEM" == systemd ]]; then
+ log "State preserved at $STATE_DIR. Check: journalctl -u $SERVICE -n 50 --no-pager"
+ if ((NO_START)); then log "Files installed only. Start with: systemctl enable --now $SERVICE";else log 'Service running. Confirm the node is online and synchronized in the panel.';fi
+else
+ log "State preserved at $STATE_DIR. Check: tail -n 50 /var/log/${SERVICE}.log"
+ if ((NO_START)); then log "Files installed only. Start with: rc-update add $SERVICE default && rc-service $SERVICE start";else log 'Service running on OpenRC. Confirm the node is online and synchronized in the panel.';fi
+fi

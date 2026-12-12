@@ -42,7 +42,7 @@ def main():
   assert not ROOT.exists()
   # Exercise the panel's download wrapper too. The local artifact
   # fixture uses the test CA; a public OSS endpoint uses the system trust store.
-  wrapper=generated['command'].replace('wget ', 'wget --ca-certificate='+CA+' ',1).replace('bash nekopass-install-agent.sh ', 'bash nekopass-install-agent.sh --service-name '+SERVICE+' ',1)
+  wrapper=generated['command'].replace('wget ', 'wget --ca-certificate='+CA+' ',1).replace('sh nekopass-install-agent.sh ', 'sh nekopass-install-agent.sh --service-name '+SERVICE+' ',1)
   installed=subprocess.run(['bash','-c',wrapper],env={**os.environ,'CURL_CA_BUNDLE':CA},capture_output=True,text=True,timeout=180)
   assert installed.returncode==0, installed.stdout+installed.stderr
   info=lambda:next(n for n in api('admin/nodes') if n['id']==node)
@@ -54,7 +54,7 @@ def main():
   assert subprocess.check_output([str(BIN),'-version'],text=True).startswith('nekopass-agent '+cfg['agent_version']+' linux/amd64')
   print('PASS download without checksum files, persistent node key, enrollment and isolated systemd start',flush=True)
   new=api('admin/nodes/'+str(node)+'/install-command',{},'POST')
-  upgrade=shlex.split(new['command'].split(' && bash nekopass-install-agent.sh ',1)[1])
+  upgrade=shlex.split(new['command'].split(' && sh nekopass-install-agent.sh ',1)[1])
   assert new['existing_node']
   command(*upgrade)
   wait(lambda:info()['online'] and not info()['sync_error'])

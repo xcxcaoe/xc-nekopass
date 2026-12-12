@@ -1,13 +1,13 @@
 # 安装节点
 
-支持 Linux、amd64 / arm64，要求运行中的 systemd。
+支持 Linux（amd64 / arm64），兼容主流 **systemd** 发行版（Debian / Ubuntu / Rocky / CentOS）与 **Alpine Linux（OpenRC）**。
 
 ## 一键接入（单机与多入口负载组）
 
 - **单机接入**：在后台「节点管理」创建节点，复制该节点的「安装命令」，以 `root` 在节点服务器执行（单机安装命令与节点一对一绑定，不可多机复用）。
 - **多入口负载组批量接入**：在「节点管理 → 节点组」创建入口负载组后点击 **「组安装命令」**，在任意多台新服务器以 `root` 运行同一条命令，每台机器会自动注册独立身份、加入该组并继承组的防扫描端口与协议模式，详见 [入口负载组](./ingress-groups.md)。
 
-命令使用 `wget … -O nekopass-install-agent.sh && bash nekopass-install-agent.sh …`，参数直接包含主控 gRPC 地址与端口、节点密钥、版本和下载源。节点地址使用 `https://`（公共 CA 可信证书）或测试用 `http://`（明文 HTTP/2），不附带 CA 参数。命令可重复使用，自动判断首次安装或覆盖安装；传入的连接参数会覆盖配置文件，已有状态文件保留。
+命令使用 `wget … -O nekopass-install-agent.sh && sh nekopass-install-agent.sh …`（兼容未预装 `bash` 的 Alpine Linux 裸机），参数直接包含主控 gRPC 地址与端口、节点密钥（或组安装凭证）、版本和下载源。Alpine 系统会自动通过 `apk` 补齐依赖并注册为 OpenRC `supervise-daemon` 常驻服务及后台更新监听服务，支持面板一键更新。节点地址使用 `https://`（公共 CA 可信证书）或测试用 `http://`（明文 HTTP/2），不附带 CA 参数。命令可重复使用，自动判断首次安装或覆盖安装；传入的连接参数会覆盖配置文件，已有状态文件保留。
 
 节点显示「在线 / 已同步」后即可使用。端口范围、入口出口和探针设置均在后台修改。
 

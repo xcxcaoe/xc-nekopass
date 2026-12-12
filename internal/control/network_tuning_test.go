@@ -21,8 +21,8 @@ func TestNetworkTuneScriptEndpointAndAdminAPI(t *testing.T) {
 		t.Fatalf("expected 200 for /tune-network.sh, got %d: %s", rec.Code, rec.Body.String())
 	}
 	body := rec.Body.String()
-	if !strings.HasPrefix(body, "#!/usr/bin/env bash\n") {
-		t.Fatalf("script must start with LF bash shebang, got prefix: %q", body[:min(32, len(body))])
+	if !strings.HasPrefix(body, "#!/bin/sh\n") {
+		t.Fatalf("script must start with LF sh shebang, got prefix: %q", body[:min(32, len(body))])
 	}
 	if strings.Contains(body, "\r\n") {
 		t.Fatal("script must not contain CRLF line endings")

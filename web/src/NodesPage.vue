@@ -101,7 +101,7 @@ async function syncGroupDNSNow() {
   })
 }
 async function copyInstall() { try { await copyText(installCommand.value); ElMessage.success('安装命令已复制') } catch { ElMessage.warning('复制失败，请手动选择复制') } }
-const tuneDialog = ref(false), tuneLoading = ref(false), tuneError = ref(''), tuneVersion = ref('1.0.0'), tuneScriptURL = ref('')
+const tuneDialog = ref(false), tuneLoading = ref(false), tuneError = ref(''), tuneVersion = ref('1.1.0'), tuneScriptURL = ref('')
 const tuneMode = ref<'auto' | 'tcp' | 'udp'>('auto'), tuneDryRun = ref(false), tuneRestartAgent = ref(false), tuneRollback = ref(false), tuneUseWget = ref(false)
 function shellSingleQuote(s: string): string { return "'" + s.replace(/'/g, "'\"'\"'") + "'" }
 const tuneArgs = computed(() => {
@@ -114,8 +114,8 @@ const tuneArgs = computed(() => {
 const tuneCommand = computed(() => {
   const url = tuneScriptURL.value || `${location.origin}/tune-network.sh`
   const q = shellSingleQuote(url)
-  if (tuneUseWget.value) return `wget -qO- ${q} | sudo bash -s -- ${tuneArgs.value}`
-  return `curl -fsSL ${q} | sudo bash -s -- ${tuneArgs.value}`
+  if (tuneUseWget.value) return `wget -qO- ${q} | sh -s -- ${tuneArgs.value}`
+  return `curl -fsSL ${q} | sh -s -- ${tuneArgs.value}`
 })
 async function openNetworkTuning() {
   tuneDialog.value = true
@@ -358,7 +358,7 @@ async function remove(kind: 'nodes' | 'node-groups', id: number) {
  </el-dialog>
  <el-dialog v-model="tuneDialog" :title="`一键自适应 TCP / UDP 网络调优 (v${tuneVersion})`" width="780px" top="4vh" class="managed-form-dialog">
   <el-alert v-if="tuneError" type="warning" show-icon :closable="false" class="security-banner" :title="tuneError" />
-  <p class="subtle management-intro"><strong>功能介绍：</strong>面向入口机、中转机与落地机的自适应 Linux 内核网络加速脚本。脚本会自动探测服务器内存、CPU 核数、内核版本、虚拟化类型（KVM/物理机/容器）与默认公网网卡，按四档内存策略精准下发 <code>BBR + FQ</code>、自适应 TCP/UDP 缓冲区、关闭空闲慢启动、MTU 探测、低发送队列膨胀及高并发软中断预算；修改前自动备份，默认<strong>零中断热生效</strong>，并随时支持一键无损回滚。</p>
+  <p class="subtle management-intro"><strong>功能介绍：</strong>面向入口机、中转机与落地机的自适应 Linux 内核网络加速脚本（兼容 Debian/Ubuntu/CentOS systemd 与 Alpine Linux OpenRC）。脚本会自动探测服务器内存、CPU 核数、内核版本、虚拟化类型（KVM/物理机/容器）与默认公网网卡，按四档内存策略精准下发 <code>BBR + FQ</code>、自适应 TCP/UDP 缓冲区、关闭空闲慢启动、MTU 探测、低发送队列膨胀及高并发软中断预算；修改前自动备份，默认<strong>零中断热生效</strong>，并随时支持一键无损回滚。</p>
   <el-form label-position="top" v-loading="tuneLoading">
    <el-form-item label="选择调优模式">
     <el-radio-group v-model="tuneMode" :disabled="tuneRollback" data-testid="tune-mode-group">

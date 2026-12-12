@@ -374,7 +374,7 @@ func installCommand(v SystemSettings, token string, _ bool) string {
 			quoted = append(quoted, shellQuote(a))
 		}
 	}
-	return "wget " + shellQuote(v.InstallerURL) + " -O nekopass-install-agent.sh && bash nekopass-install-agent.sh " + strings.Join(quoted, " ")
+	return "wget " + shellQuote(v.InstallerURL) + " -O nekopass-install-agent.sh && sh nekopass-install-agent.sh " + strings.Join(quoted, " ")
 }
 func (s *Server) nodeInstallCommand(w http.ResponseWriter, r *http.Request) {
 	if !admin(w, r) {

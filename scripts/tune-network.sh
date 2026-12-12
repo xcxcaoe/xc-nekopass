@@ -1,12 +1,13 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Nekopass Adaptive TCP / UDP Network Tuning Script
-# Version: 1.0.0
+# Version: 1.1.0
+# POSIX sh compatible (supports Debian/Ubuntu/RHEL systemd and Alpine Linux OpenRC).
 # Safely detects memory, CPU, kernel, virtualization, and default network interface,
-# applies adaptive sysctl/qdisc/systemd tuning with automatic backup and one-click rollback.
+# applies adaptive sysctl/qdisc/service tuning with automatic backup and one-click rollback.
 
-set -euo pipefail
+set -eu
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 MODE="auto"
 DRY_RUN=0
 RESTART_AGENT=0
@@ -18,6 +19,7 @@ AGENT_DROPIN_FILE="${AGENT_DROPIN_DIR}/99-net-tune.conf"
 JOURNAL_DROPIN_DIR="/etc/systemd/journald.conf.d"
 JOURNAL_DROPIN_FILE="${JOURNAL_DROPIN_DIR}/99-nekopass-tune.conf"
 QDISC_SERVICE_FILE="/etc/systemd/system/nekopass-qdisc.service"
+OPENRC_QDISC_FILE="/etc/local.d/nekopass-qdisc.start"
 BACKUP_BASE="/etc/nekopass/tuning-backup"
 
 log_info()  { printf '[INFO] %s\n' "$*"; }
@@ -27,10 +29,11 @@ log_err()   { printf '[ERR]  %s\n' "$*" >&2; }
 
 usage() {
   cat <<'EOF'
-Nekopass 一键自适应 TCP / UDP 网络调优脚本 (v1.0.0)
+Nekopass 一键自适应 TCP / UDP 网络调优脚本 (v1.1.0)
+兼容 Debian / Ubuntu / CentOS (systemd) 与 Alpine Linux (OpenRC)
 
 用法:
-  bash tune-network.sh [选项]
+  sh tune-network.sh [选项]
 
 选项:
   --mode=auto|tcp|udp   调优模式（默认: auto）
@@ -45,14 +48,14 @@ Nekopass 一键自适应 TCP / UDP 网络调优脚本 (v1.0.0)
 EOF
 }
 
-while [[ $# -gt 0 ]]; do
+while [ $# -gt 0 ]; do
   case "$1" in
     --mode=*)
       MODE="${1#*=}"
       shift
       ;;
     --mode)
-      if [[ $# -lt 2 ]]; then
+      if [ $# -lt 2 ]; then
         log_err "--mode 缺少参数值 (auto|tcp|udp)"
         exit 1
       fi
@@ -91,76 +94,87 @@ case "$MODE" in
     ;;
 esac
 
-if [[ "$(uname -s)" != "Linux" ]]; then
+if [ "$(uname -s)" != "Linux" ]; then
   log_err "此脚本仅支持 Linux 系统。"
   exit 1
 fi
 
-if [[ "${DRY_RUN}" -eq 0 && "$(id -u)" -ne 0 ]]; then
-  log_err "请使用 root 权限运行此脚本（例如 sudo bash ...），或追加 --dry-run 仅做只读检测。"
+if [ "$DRY_RUN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
+  log_err "请使用 root 权限运行此脚本，或追加 --dry-run 仅做只读检测。"
   exit 1
 fi
 
 read_sysctl() {
-  local key="$1"
-  local path="/proc/sys/${key//./\/}"
-  if [[ -r "$path" ]]; then
-    tr '\t' ' ' < "$path" | xargs
+  _key="$1"
+  _path="/proc/sys/$(printf '%s' "$_key" | tr '.' '/')"
+  if [ -r "$_path" ]; then
+    tr '\t\n' '  ' < "$_path" | sed 's/  */ /g; s/^ //; s/ $//'
   else
     printf 'N/A'
   fi
 }
 
 detect_default_iface() {
-  local iface=""
+  _iface=""
   if command -v ip >/dev/null 2>&1; then
-    iface="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
-    if [[ -z "$iface" ]]; then
-      iface="$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+    _iface="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+    if [ -z "$_iface" ]; then
+      _iface="$(ip -6 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
     fi
   fi
-  printf '%s' "$iface"
+  printf '%s' "$_iface"
 }
 
 detect_virt() {
   if command -v systemd-detect-virt >/dev/null 2>&1; then
     systemd-detect-virt 2>/dev/null || printf 'none'
+  elif [ -f /proc/user_beancounters ]; then
+    printf 'openvz'
+  elif grep -qaE 'lxc|docker|containerd' /proc/1/cgroup 2>/dev/null; then
+    printf 'lxc'
   else
     printf 'unknown'
   fi
 }
 
+has_systemd() {
+  [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1
+}
+
+has_openrc() {
+  command -v rc-service >/dev/null 2>&1 && command -v rc-update >/dev/null 2>&1
+}
+
 do_rollback() {
   log_info "开始执行一键回滚..."
-  local latest_backup=""
-  if [[ -d "$BACKUP_BASE" ]]; then
+  latest_backup=""
+  if [ -d "$BACKUP_BASE" ]; then
     latest_backup="$(ls -1dt "${BACKUP_BASE}"/* 2>/dev/null | head -n 1 || true)"
   fi
 
-  rm -f "$SYSCTL_FILE" "$AGENT_DROPIN_FILE" "$JOURNAL_DROPIN_FILE"
-  if [[ -f "$QDISC_SERVICE_FILE" ]]; then
-    if command -v systemctl >/dev/null 2>&1; then
+  rm -f "$SYSCTL_FILE" "$AGENT_DROPIN_FILE" "$JOURNAL_DROPIN_FILE" "$OPENRC_QDISC_FILE"
+  if [ -f "$QDISC_SERVICE_FILE" ]; then
+    if has_systemd; then
       systemctl disable nekopass-qdisc.service >/dev/null 2>&1 || true
     fi
     rm -f "$QDISC_SERVICE_FILE"
   fi
 
-  if [[ -n "$latest_backup" && -d "$latest_backup" ]]; then
+  if [ -n "$latest_backup" ] && [ -d "$latest_backup" ]; then
     log_info "发现最近备份目录: ${latest_backup}"
-    [[ -f "${latest_backup}/99-zz-nekopass-net-tune.conf" ]] && cp -a "${latest_backup}/99-zz-nekopass-net-tune.conf" "$SYSCTL_FILE"
-    if [[ -f "${latest_backup}/99-net-tune.conf" ]]; then
+    [ -f "${latest_backup}/99-zz-nekopass-net-tune.conf" ] && cp -a "${latest_backup}/99-zz-nekopass-net-tune.conf" "$SYSCTL_FILE"
+    if [ -f "${latest_backup}/99-net-tune.conf" ]; then
       mkdir -p "$AGENT_DROPIN_DIR"
       cp -a "${latest_backup}/99-net-tune.conf" "$AGENT_DROPIN_FILE"
     fi
-    if [[ -f "${latest_backup}/99-nekopass-tune.conf" ]]; then
+    if [ -f "${latest_backup}/99-nekopass-tune.conf" ]; then
       mkdir -p "$JOURNAL_DROPIN_DIR"
       cp -a "${latest_backup}/99-nekopass-tune.conf" "$JOURNAL_DROPIN_FILE"
     fi
-    if [[ -f "${latest_backup}/prev_qdisc.txt" ]] && command -v tc >/dev/null 2>&1; then
-      local prev_iface prev_qdisc
+    if [ -f "${latest_backup}/prev_qdisc.txt" ] && command -v tc >/dev/null 2>&1; then
       prev_iface="$(awk '{print $1}' "${latest_backup}/prev_qdisc.txt" 2>/dev/null || true)"
       prev_qdisc="$(awk '{print $2}' "${latest_backup}/prev_qdisc.txt" 2>/dev/null || true)"
-      if [[ -n "$prev_iface" && -n "$prev_qdisc" && "$prev_qdisc" != "noqueue" ]]; then
+      if [ -n "$prev_iface" ] && [ -n "$prev_qdisc" ] && [ "$prev_qdisc" != "noqueue" ] && [ "$prev_qdisc" != "N/A" ]; then
         tc qdisc replace dev "$prev_iface" root "$prev_qdisc" 2>/dev/null || true
       fi
     fi
@@ -168,15 +182,15 @@ do_rollback() {
     log_warn "未找到历史备份目录，已直接移除 Nekopass 调优配置文件并恢复系统默认 sysctl。"
   fi
 
-  sysctl --system >/dev/null 2>&1 || true
-  if command -v systemctl >/dev/null 2>&1; then
+  sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.conf >/dev/null 2>&1 || true
+  if has_systemd; then
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl try-restart systemd-journald >/dev/null 2>&1 || true
   fi
   log_ok "已回滚网络调优配置。当前拥塞算法: $(read_sysctl net.ipv4.tcp_congestion_control)，默认队列: $(read_sysctl net.core.default_qdisc)"
 }
 
-if [[ "$ROLLBACK" -eq 1 ]]; then
+if [ "$ROLLBACK" -eq 1 ]; then
   do_rollback
   exit 0
 fi
@@ -184,7 +198,7 @@ fi
 # 1. Hardware & environment detection
 MEM_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || echo 1048576)"
 MEM_MB="$(( MEM_KB / 1024 ))"
-CPU_CORES="$(nproc 2>/dev/null || echo 1)"
+CPU_CORES="$(nproc 2>/dev/null || grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
 KERNEL_REL="$(uname -r)"
 VIRT="$(detect_virt)"
 DEF_IF="$(detect_default_iface)"
@@ -207,12 +221,12 @@ BEFORE_SSAI="$(read_sysctl net.ipv4.tcp_slow_start_after_idle)"
 BEFORE_MTU="$(read_sysctl net.ipv4.tcp_mtu_probing)"
 BEFORE_LOWAT="$(read_sysctl net.ipv4.tcp_notsent_lowat)"
 BEFORE_IF_QDISC="N/A"
-if [[ -n "$DEF_IF" ]] && command -v tc >/dev/null 2>&1; then
+if [ -n "$DEF_IF" ] && command -v tc >/dev/null 2>&1; then
   BEFORE_IF_QDISC="$(tc qdisc show dev "$DEF_IF" 2>/dev/null | awk 'NR==1 {print $2}' || echo N/A)"
 fi
 
 # 2. Adaptive memory tier calculation
-if (( MEM_MB <= 512 )); then
+if [ "$MEM_MB" -le 512 ]; then
   TIER_NAME="微型安全档 (<=512MB RAM)"
   RMEM_MAX=8388608
   WMEM_MAX=8388608
@@ -231,7 +245,7 @@ if (( MEM_MB <= 512 )); then
   NETDEV_BUDGET=450
   NETDEV_BUDGET_USECS=6000
   TCP_MEM="16384 24576 32768"
-elif (( MEM_MB <= 1200 )); then
+elif [ "$MEM_MB" -le 1200 ]; then
   TIER_NAME="轻量性能档 (513MB-1.2GB RAM)"
   RMEM_MAX=16777216
   WMEM_MAX=16777216
@@ -250,7 +264,7 @@ elif (( MEM_MB <= 1200 )); then
   NETDEV_BUDGET=600
   NETDEV_BUDGET_USECS=8000
   TCP_MEM="32768 49152 65536"
-elif (( MEM_MB <= 4096 )); then
+elif [ "$MEM_MB" -le 4096 ]; then
   TIER_NAME="均衡加速档 (1.2GB-4GB RAM)"
   RMEM_MAX=33554432
   WMEM_MAX=33554432
@@ -291,45 +305,38 @@ else
 fi
 
 # Adjust defaults by mode
-if [[ "$MODE" == "tcp" ]]; then
+if [ "$MODE" = "tcp" ]; then
   RMEM_DEF="$TCP_DEF"
   WMEM_DEF="$TCP_DEF"
   UDP_MIN=16384
-elif [[ "$MODE" == "udp" ]]; then
-  RMEM_DEF="$UDP_DEF"
-  WMEM_DEF="$UDP_DEF"
-  UDP_MIN=65536
 else
   RMEM_DEF="$UDP_DEF"
   WMEM_DEF="$UDP_DEF"
   UDP_MIN=65536
 fi
 
-# Scale netdev_budget mildly with CPU cores while staying safe
-if (( CPU_CORES >= 4 && NETDEV_BUDGET < 1200 )); then
+if [ "$CPU_CORES" -ge 4 ] && [ "$NETDEV_BUDGET" -lt 1200 ]; then
   NETDEV_BUDGET=1200
 fi
 
 # 3. Congestion control & qdisc capability detection
-if [[ "$DRY_RUN" -eq 0 && "$IS_CONTAINER" -eq 0 ]]; then
+if [ "$DRY_RUN" -eq 0 ] && [ "$IS_CONTAINER" -eq 0 ]; then
   modprobe tcp_bbr 2>/dev/null || true
   modprobe sch_fq 2>/dev/null || true
 fi
 
 AVAIL_CC="$(read_sysctl net.ipv4.tcp_available_congestion_control)"
-if [[ " ${AVAIL_CC} " == *" bbr "* ]]; then
-  TARGET_CC="bbr"
-elif [[ " ${AVAIL_CC} " == *" cubic "* ]]; then
-  TARGET_CC="cubic"
-else
-  TARGET_CC="${BEFORE_CC}"
-fi
+case " ${AVAIL_CC} " in
+  *" bbr "*) TARGET_CC="bbr" ;;
+  *" cubic "*) TARGET_CC="cubic" ;;
+  *) TARGET_CC="${BEFORE_CC}" ;;
+esac
 
 TARGET_QDISC="fq"
-if [[ "$IS_CONTAINER" -eq 0 ]]; then
-  if ! grep -qw 'sch_fq' /proc/modules 2>/dev/null && ! [[ -d /sys/module/sch_fq ]]; then
+if [ "$IS_CONTAINER" -eq 0 ]; then
+  if ! grep -qw 'sch_fq' /proc/modules 2>/dev/null && [ ! -d /sys/module/sch_fq ]; then
     if command -v modinfo >/dev/null 2>&1 && ! modinfo sch_fq >/dev/null 2>&1; then
-      if [[ "$BEFORE_QDISC_DEFAULT" == "fq_codel" || "$BEFORE_QDISC_DEFAULT" == "cake" ]]; then
+      if [ "$BEFORE_QDISC_DEFAULT" = "fq_codel" ] || [ "$BEFORE_QDISC_DEFAULT" = "cake" ]; then
         TARGET_QDISC="$BEFORE_QDISC_DEFAULT"
       else
         TARGET_QDISC="fq_codel"
@@ -340,7 +347,9 @@ fi
 
 # 4. Build sysctl profile
 HAS_CONNTRACK=0
-[[ -w /proc/sys/net/netfilter/nf_conntrack_max || -r /proc/sys/net/netfilter/nf_conntrack_max ]] && HAS_CONNTRACK=1
+if [ -w /proc/sys/net/netfilter/nf_conntrack_max ] || [ -r /proc/sys/net/netfilter/nf_conntrack_max ]; then
+  HAS_CONNTRACK=1
+fi
 
 build_sysctl_content() {
   cat <<EOF
@@ -390,7 +399,7 @@ net.ipv4.udp_rmem_min = ${UDP_MIN}
 net.ipv4.udp_wmem_min = ${UDP_MIN}
 EOF
 
-  if [[ "$HAS_CONNTRACK" -eq 1 ]]; then
+  if [ "$HAS_CONNTRACK" -eq 1 ]; then
     cat <<EOF
 
 # Conntrack sizing & faster UDP recycling (prevents table exhaustion under port hopping)
@@ -401,6 +410,11 @@ EOF
   fi
 }
 
+CONNTRACK_DESC="未加载(自动跳过)"
+if [ "$HAS_CONNTRACK" -eq 1 ]; then
+  CONNTRACK_DESC="已启用(${CONNTRACK_MAX})"
+fi
+
 echo "=================================================================="
 echo " Nekopass 一键自适应网络调优 (v${SCRIPT_VERSION})"
 echo "=================================================================="
@@ -408,10 +422,10 @@ printf ' 调优模式   : %s\n' "$MODE"
 printf ' 硬件画像   : %s MB RAM / %s vCPU / 虚拟化: %s\n' "$MEM_MB" "$CPU_CORES" "$VIRT"
 printf ' 内核与网卡 : %s / 默认网卡: %s (当前 qdisc: %s)\n' "$KERNEL_REL" "${DEF_IF:-未检出}" "$BEFORE_IF_QDISC"
 printf ' 自适应档位 : %s\n' "$TIER_NAME"
-printf ' 目标引擎   : 拥塞控制=%s | 队列调度=%s | Conntrack=%s\n' "$TARGET_CC" "$TARGET_QDISC" "$( [[ "$HAS_CONNTRACK" -eq 1 ]] && echo "已启用(${CONNTRACK_MAX})" || echo "未加载(自动跳过)" )"
+printf ' 目标引擎   : 拥塞控制=%s | 队列调度=%s | Conntrack=%s\n' "$TARGET_CC" "$TARGET_QDISC" "$CONNTRACK_DESC"
 echo "=================================================================="
 
-if [[ "$DRY_RUN" -eq 1 ]]; then
+if [ "$DRY_RUN" -eq 1 ]; then
   echo
   log_info "[DRY-RUN 预览模式] 以下为推荐写入 ${SYSCTL_FILE} 的参数（本次未对系统做任何修改）："
   echo "------------------------------------------------------------------"
@@ -425,10 +439,10 @@ fi
 TS="$(date +%Y%m%d-%H%M%S)"
 CUR_BACKUP="${BACKUP_BASE}/${TS}"
 mkdir -p "$CUR_BACKUP"
-[[ -f "$SYSCTL_FILE" ]] && cp -a "$SYSCTL_FILE" "${CUR_BACKUP}/99-zz-nekopass-net-tune.conf"
-[[ -f "$AGENT_DROPIN_FILE" ]] && cp -a "$AGENT_DROPIN_FILE" "${CUR_BACKUP}/99-net-tune.conf"
-[[ -f "$JOURNAL_DROPIN_FILE" ]] && cp -a "$JOURNAL_DROPIN_FILE" "${CUR_BACKUP}/99-nekopass-tune.conf"
-if [[ -n "$DEF_IF" ]]; then
+[ -f "$SYSCTL_FILE" ] && cp -a "$SYSCTL_FILE" "${CUR_BACKUP}/99-zz-nekopass-net-tune.conf"
+[ -f "$AGENT_DROPIN_FILE" ] && cp -a "$AGENT_DROPIN_FILE" "${CUR_BACKUP}/99-net-tune.conf"
+[ -f "$JOURNAL_DROPIN_FILE" ] && cp -a "$JOURNAL_DROPIN_FILE" "${CUR_BACKUP}/99-nekopass-tune.conf"
+if [ -n "$DEF_IF" ]; then
   printf '%s %s\n' "$DEF_IF" "$BEFORE_IF_QDISC" > "${CUR_BACKUP}/prev_qdisc.txt"
 fi
 log_info "已备份现有调优前状态至: ${CUR_BACKUP}"
@@ -440,10 +454,12 @@ build_sysctl_content > "$SYSCTL_FILE"
 APPLIED_COUNT=0
 SKIPPED_COUNT=0
 while IFS= read -r line; do
-  [[ -z "$line" || "$line" == \#* ]] && continue
-  key="$(printf '%s' "$line" | awk -F'=' '{print $1}' | xargs)"
-  val="$(printf '%s' "$line" | cut -d'=' -f2- | xargs)"
-  [[ -z "$key" ]] && continue
+  case "$line" in
+    ""|\#*) continue ;;
+  esac
+  key="$(printf '%s' "$line" | awk -F'=' '{print $1}' | sed 's/^ *//; s/ *$//')"
+  val="$(printf '%s' "$line" | cut -d'=' -f2- | sed 's/^ *//; s/ *$//')"
+  [ -z "$key" ] && continue
   if sysctl -w "${key}=${val}" >/dev/null 2>&1; then
     APPLIED_COUNT=$((APPLIED_COUNT + 1))
   else
@@ -454,10 +470,10 @@ done < "$SYSCTL_FILE"
 log_ok "sysctl 参数已热生效：成功 ${APPLIED_COUNT} 项，跳过 ${SKIPPED_COUNT} 项（配置文件：${SYSCTL_FILE}）"
 
 # 7. Apply live qdisc on default interface and persist across reboot
-if [[ -n "$DEF_IF" && "$IS_CONTAINER" -eq 0 ]] && command -v tc >/dev/null 2>&1; then
+if [ -n "$DEF_IF" ] && [ "$IS_CONTAINER" -eq 0 ] && command -v tc >/dev/null 2>&1; then
   if tc qdisc replace dev "$DEF_IF" root "$TARGET_QDISC" 2>/dev/null; then
     log_ok "已对网卡 ${DEF_IF} 实时生效队列调度: ${TARGET_QDISC}"
-    if command -v systemctl >/dev/null 2>&1 && [[ -d /etc/systemd/system ]]; then
+    if has_systemd && [ -d /etc/systemd/system ]; then
       cat > "$QDISC_SERVICE_FILE" <<EOF
 [Unit]
 Description=Apply Nekopass adaptive qdisc (${TARGET_QDISC}) on default interface
@@ -474,15 +490,24 @@ WantedBy=multi-user.target
 EOF
       systemctl daemon-reload >/dev/null 2>&1 || true
       systemctl enable nekopass-qdisc.service >/dev/null 2>&1 || true
+    elif has_openrc; then
+      mkdir -p /etc/local.d
+      cat > "$OPENRC_QDISC_FILE" <<EOF
+#!/bin/sh
+IFACE=\$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i=="dev"){print \$(i+1); exit}}')
+[ -n "\$IFACE" ] && tc qdisc replace dev "\$IFACE" root ${TARGET_QDISC} 2>/dev/null || true
+EOF
+      chmod +x "$OPENRC_QDISC_FILE"
+      rc-update add local default >/dev/null 2>&1 || true
     fi
   else
     log_warn "网卡 ${DEF_IF} 实时切换 qdisc=${TARGET_QDISC} 失败（可能受虚拟网卡驱动限制），已保留默认队列。"
   fi
 fi
 
-# 8. Optimize nekopass-agent systemd limits (FD, scheduling priority, OOM guard)
-AGENT_NOTE="未检测到 nekopass-agent.service（跳过）"
-if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files nekopass-agent.service >/dev/null 2>&1 && systemctl cat nekopass-agent.service >/dev/null 2>&1; then
+# 8. Optimize nekopass-agent service limits (systemd or OpenRC)
+AGENT_NOTE="未检测到 nekopass-agent 服务（跳过）"
+if has_systemd && systemctl list-unit-files nekopass-agent.service >/dev/null 2>&1 && systemctl cat nekopass-agent.service >/dev/null 2>&1; then
   mkdir -p "$AGENT_DROPIN_DIR"
   cat > "$AGENT_DROPIN_FILE" <<'EOF'
 [Service]
@@ -492,17 +517,25 @@ Nice=-5
 OOMScoreAdjust=-200
 EOF
   systemctl daemon-reload >/dev/null 2>&1 || true
-  if [[ "$RESTART_AGENT" -eq 1 ]]; then
+  if [ "$RESTART_AGENT" -eq 1 ]; then
     systemctl restart nekopass-agent.service
-    AGENT_NOTE="已写入 LimitNOFILE=1048576 / Nice=-5 并重启生效"
+    AGENT_NOTE="已写入 LimitNOFILE=1048576 / Nice=-5 并重启生效 (systemd)"
   else
     AGENT_NOTE="已写入 LimitNOFILE=1048576 / Nice=-5（为避免中断现网流量未重启，下次重启或追加 --restart-agent 生效）"
   fi
   log_ok "nekopass-agent 服务资源优化完成: ${AGENT_NOTE}"
+elif has_openrc && [ -f /etc/init.d/nekopass-agent ]; then
+  if [ "$RESTART_AGENT" -eq 1 ]; then
+    rc-service nekopass-agent restart >/dev/null 2>&1 || true
+    AGENT_NOTE="OpenRC 服务已配置 rc_ulimit=1048576 并重启生效"
+  else
+    AGENT_NOTE="检测到 OpenRC nekopass-agent（默认已配置高 FD 上限；未主动重启以保障零中断）"
+  fi
+  log_ok "nekopass-agent 服务状态: ${AGENT_NOTE}"
 fi
 
-# 9. Cap journald disk usage to protect small VPS disks
-if command -v systemctl >/dev/null 2>&1 && [[ -d /etc/systemd ]]; then
+# 9. Cap journald disk usage on systemd hosts
+if has_systemd && [ -d /etc/systemd ]; then
   mkdir -p "$JOURNAL_DROPIN_DIR"
   cat > "$JOURNAL_DROPIN_FILE" <<'EOF'
 [Journal]
@@ -524,7 +557,7 @@ AFTER_SSAI="$(read_sysctl net.ipv4.tcp_slow_start_after_idle)"
 AFTER_MTU="$(read_sysctl net.ipv4.tcp_mtu_probing)"
 AFTER_LOWAT="$(read_sysctl net.ipv4.tcp_notsent_lowat)"
 AFTER_IF_QDISC="N/A"
-if [[ -n "$DEF_IF" ]] && command -v tc >/dev/null 2>&1; then
+if [ -n "$DEF_IF" ] && command -v tc >/dev/null 2>&1; then
   AFTER_IF_QDISC="$(tc qdisc show dev "$DEF_IF" 2>/dev/null | awk 'NR==1 {print $2}' || echo N/A)"
 fi
 

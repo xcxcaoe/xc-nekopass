@@ -49,7 +49,10 @@ func run() error {
 	}
 	defer engine.Close()
 	// The privileged updater is installed separately; Agent retains its normal user.
-	if _, err := os.Stat("/etc/systemd/system/" + filepath.Base(filepath.Dir(*statePath)) + "-update.path"); err == nil {
+	svcName := filepath.Base(filepath.Dir(*statePath))
+	_, systemdUpdaterErr := os.Stat("/etc/systemd/system/" + svcName + "-update.path")
+	_, openrcUpdaterErr := os.Stat("/etc/init.d/" + svcName + "-update")
+	if systemdUpdaterErr == nil || openrcUpdaterErr == nil {
 		if err = engine.SetUpdateDirectory(filepath.Dir(*statePath)); err != nil {
 			return err
 		}

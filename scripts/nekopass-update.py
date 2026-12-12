@@ -79,6 +79,37 @@ def run(args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
+def has_systemd():
+    return pathlib.Path('/run/systemd/system').is_dir() and bool(shutil.which('systemctl'))
+
+
+def service_active(service):
+    if has_systemd():
+        return subprocess.run(['systemctl', 'is-active', '--quiet', service]).returncode == 0
+    return subprocess.run(['rc-service', service, 'status'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def service_stop(service, **kwargs):
+    if has_systemd():
+        run(['systemctl', 'stop', service], **kwargs)
+    else:
+        run(['rc-service', service, 'stop'], **kwargs)
+
+
+def service_start(service):
+    if has_systemd():
+        run(['systemctl', 'start', service])
+    else:
+        run(['rc-service', service, 'start'])
+
+
+def service_verify_active(service):
+    if has_systemd():
+        run(['systemctl', 'is-active', '--quiet', service])
+    else:
+        run(['rc-service', service, 'status'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def current(binary, agent):
     output = subprocess.check_output([str(binary), '-version'], text=True, timeout=15).strip().split()
     if len(output) != 3 or output[0] != ('nekopass-agent' if agent else 'nekopass'):
@@ -210,7 +241,7 @@ def update(service, version):
     arch = {'x86_64': 'amd64', 'aarch64': 'arm64'}.get(platform.machine())
     if not arch:
         raise ValueError('Only Linux amd64/arm64 is supported')
-    active = subprocess.run(['systemctl', 'is-active', '--quiet', service]).returncode == 0 or resume_active
+    active = service_active(service) or resume_active
     # Staging stays on the binary filesystem, allowing atomic rename.
     with tempfile.TemporaryDirectory(prefix='.update-', dir=base) as temp:
         stage = pathlib.Path(temp)
@@ -234,7 +265,7 @@ def update(service, version):
             shutil.copy2(binary, backup)
         print('Updating', service, old, '->', version, flush=True)
         if active:
-            run(['systemctl', 'stop', service])
+            service_stop(service)
         installed = False
         migration_attempted = False
         migration_succeeded = False
@@ -261,6 +292,8 @@ def update(service, version):
                 migration_succeeded = True
             else:
                 os.replace(replacement, binary)
+                if not has_systemd() and shutil.which('setcap'):
+                    subprocess.run(['setcap', 'cap_net_bind_service,cap_net_raw=+ep', str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 installed = True
             if not agent:
                 # Never perform fallible asset/helper copies before installing
@@ -274,17 +307,19 @@ def update(service, version):
                         target.chmod(0o755)
                 run([str(base / 'bin/nekopass-update'), '--service', service, '--setup-panel'])
             if active:
-                run(['systemctl', 'start', service])
+                service_start(service)
                 time.sleep(3)
-                run(['systemctl', 'is-active', '--quiet', service])
+                service_verify_active(service)
         except Exception:
             if agent:
-                run(['systemctl', 'stop', service], stdout=subprocess.DEVNULL)
+                service_stop(service, stdout=subprocess.DEVNULL)
                 shutil.copy2(backup, binary)
+                if not has_systemd() and shutil.which('setcap'):
+                    subprocess.run(['setcap', 'cap_net_bind_service,cap_net_raw=+ep', str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if active:
-                    run(['systemctl', 'start', service])
+                    service_start(service)
             elif active and (installed and migration_succeeded or not migration_attempted and not pending.exists()):
-                run(['systemctl', 'start', service])
+                service_start(service)
             raise
         if not agent:
             pending.unlink(missing_ok=True)
@@ -308,7 +343,9 @@ def main():
     # including when the installed binary already is the latest version.
     if not args.service.startswith('nekopass-agent') and not args.check and not args.request:
         setup_panel_update(args.service)
-    lock = pathlib.Path('/run/lock') / (args.service + '-update.lock')
+    lock_dir = pathlib.Path('/run/lock')
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock = lock_dir / (args.service + '-update.lock')
     with lock.open('w') as locked:
         fcntl.flock(locked, fcntl.LOCK_EX)
         directory = pathlib.Path('/var/lib') / args.service
