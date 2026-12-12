@@ -82,8 +82,6 @@ func loadNodeInput(ctx context.Context, db interface {
 	}
 	v.DenyTCPIngress = &denyTCP
 	v.DenyUDPIngressCreation = &denyUDP
-	mode := ingressProtocolModeFromFlags(denyTCP, denyUDP)
-	v.IngressProtocolMode = &mode
 	if err = v.NodeBandwidth.load(ctx, db, id); err != nil {
 		return v, hash, err
 	}
@@ -128,6 +126,8 @@ func (s *Server) nodeProtocols(w http.ResponseWriter, r *http.Request) {
 	var config NodeProtocolsInput
 	data, _ := json.Marshal(v)
 	_ = json.Unmarshal(data, &config)
+	mode := ingressProtocolModeFromFlags(v.DenyTCPIngress != nil && *v.DenyTCPIngress, v.DenyUDPIngressCreation != nil && *v.DenyUDPIngressCreation)
+	config.IngressProtocolMode = &mode
 	rows, err := s.Pool.Query(r.Context(), "SELECT id,name,ingress_enabled FROM nodes WHERE id<>$1 AND ingress_enabled ORDER BY id", id)
 	if err != nil {
 		s.dbError(w, err)
