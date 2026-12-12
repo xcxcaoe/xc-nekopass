@@ -22,6 +22,8 @@
 ## 概述
 Nekopass是一个开源免费的转发面板，设计参考了nyanpass，但是你不需要为nekopass支付一分钱，当然如果你乐意都话，欢迎捐款
 
+- 在线文档（`xc-nekopass`）：https://xcxcaoe.github.io/xc-nekopass/
+
 ### 核心特性
 
 - 开源免费，采用 GPL-3.0 许可证。

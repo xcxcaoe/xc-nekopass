@@ -1,30 +1,41 @@
 import { defineConfig } from 'vitepress'
 
-const base = process.env.VITEPRESS_BASE || '/'
+const base = process.env.VITEPRESS_BASE || '/xc-nekopass/'
 if (!base.startsWith('/') || !base.endsWith('/') || /[?#\\]/.test(base)) {
   throw new Error('VITEPRESS_BASE must be a path starting and ending with /')
 }
-const repository = process.env.GITHUB_REPOSITORY
+const repository = process.env.GITHUB_REPOSITORY || 'xcxcaoe/xc-nekopass'
 
 export default defineConfig({
   lang: 'zh-CN',
-  title: 'Nekopass',
-  description: 'Nekopass 安装与使用文档',
+  title: 'xc-nekopass',
+  description: 'xc-nekopass 多入口负载均衡、SNI 防扫描与高性能 TCP / UDP 转发面板文档',
   base,
   cleanUrls: false,
   appearance: 'dark',
   head: [['link', { rel: 'icon', type: 'image/svg+xml', href: `${base}logo-mark.svg` }]],
   markdown: { lineNumbers: false },
   themeConfig: {
+    siteTitle: 'xc-nekopass',
     logo: '/logo-mark.svg',
     nav: [
+      { text: '增强特性', link: '/guide/ingress-groups' },
       { text: '使用文档', link: '/guide/panel' },
       { text: '使用示例', link: '/examples/' },
       { text: '传输协议', link: '/protocols/' },
       { text: '安全性', link: '/security/' },
-      ...(repository ? [{ text: '源码', link: `https://github.com/${repository}` }] : [])
+      { text: 'GitHub', link: `https://github.com/${repository}` }
     ],
     sidebar: [
+      {
+        text: 'xc-nekopass 增强特性',
+        items: [
+          { text: '入口负载组与多入口 DNS', link: '/guide/ingress-groups' },
+          { text: '入站转发协议模式（仅 TCP / 仅 UDP）', link: '/guide/protocol-modes' },
+          { text: 'QUIC SNI 共享入站与端口跳跃', link: '/security/quic-hopping' },
+          { text: 'UDP 性能调优与批量运维', link: '/guide/udp-tuning' }
+        ]
+      },
       {
         text: '安装与接入',
         items: [
@@ -36,6 +47,7 @@ export default defineConfig({
         text: '使用示例',
         items: [
           { text: '示例目录', link: '/examples/' },
+          { text: '多入口防扫描与 QUIC 端口跳跃', link: '/examples/multi-ingress-quic' },
           { text: 'Shadowsocks TCP / UDP', link: '/examples/shadowsocks' }
         ]
       },
@@ -58,7 +70,8 @@ export default defineConfig({
           { text: '不加密', link: '/security/none' },
           { text: 'TLS', link: '/security/tls' },
           { text: '全随机加密', link: '/security/random' },
-          { text: 'TLS 入站 / SNI 分流', link: '/security/tls-inbound' }
+          { text: 'TLS 入站 / SNI 分流', link: '/security/tls-inbound' },
+          { text: 'QUIC SNI 与端口跳跃', link: '/security/quic-hopping' }
         ]
       },
       {
@@ -88,6 +101,10 @@ export default defineConfig({
         ]
       }
     ],
+    footer: {
+      message: '基于开源 Nekopass 扩展维护 · 遵循项目开源协议',
+      copyright: 'xc-nekopass Documentation'
+    },
     search: {
       provider: 'local',
       options: {

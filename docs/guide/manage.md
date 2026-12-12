@@ -48,6 +48,10 @@ sudo nekopassctl panel update
 
 | 功能 | 文档 |
 | --- | --- |
+| 入口负载组与多入口 DNS | [入口负载组](./ingress-groups.md) |
+| 入站转发协议模式（仅 TCP / 仅 UDP / 全部） | [入站转发协议模式](./protocol-modes.md) |
+| QUIC SNI 共享入站与端口跳跃 | [QUIC SNI 与端口跳跃](../security/quic-hopping.md) |
+| UDP 性能调优与批量更新 | [UDP 性能调优与批量运维](./udp-tuning.md) |
 | 注册、SMTP、条款和邀请返利 | [注册与邀请](./account.md) |
 | 充值、购买和续费 | [商城与余额](./shop.md) |
 | 用户、个人资源和套餐 | [用户与套餐](./users.md) |
