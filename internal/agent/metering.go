@@ -10,6 +10,7 @@ import (
 
 	"github.com/nekopass/nekopass/internal/billing"
 	pb "github.com/nekopass/nekopass/internal/protocol"
+	"golang.org/x/time/rate"
 )
 
 type meteringKey struct{}
@@ -202,4 +203,103 @@ func (a *Account) billingAllowed(rate int64) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.validLocked() && (rate == 0 || !a.policy.MeteringConfigured || !a.policy.QuotaBlocked)
+}
+
+func (a *Account) allowUDPRate(n int) bool {
+	if !a.hasSpeedLimit.Load() {
+		return true
+	}
+	a.mu.Lock()
+	if !a.validLocked() {
+		a.mu.Unlock()
+		return false
+	}
+	if a.limiter.Burst() < n {
+		a.limiter.SetBurst(n)
+	}
+	allowed := a.limiter.AllowN(time.Now(), n)
+	a.mu.Unlock()
+	return allowed
+}
+
+const udpBudgetBatch = 60 << 10 // <= maxDatagram (65535)
+
+// udpBudget amortizes per-packet Account mutex locking and heap allocations across
+// 60 KiB batches while preserving exact byte accounting and per-second reporting.
+// Each goroutine owns its own udpBudget instance, so no internal mutex is needed.
+type udpBudget struct {
+	a           *Account
+	ruleLimiter *rate.Limiter
+	rate        int64
+	res         *trafficReservation
+	remaining   int
+	used        int
+}
+
+func newUDPBudget(a *Account, ruleLimiter *rate.Limiter, rate int64) *udpBudget {
+	return &udpBudget{a: a, ruleLimiter: ruleLimiter, rate: rate}
+}
+
+// consume reserves n bytes for a single UDP datagram.
+// Returns ok=true if the packet may be forwarded; fatal=true if the session should terminate.
+func (b *udpBudget) consume(n int) (ok bool, fatal bool) {
+	if n <= 0 || n > maxDatagram {
+		return false, false
+	}
+	if b.ruleLimiter != nil {
+		if b.ruleLimiter.Burst() < n {
+			b.ruleLimiter.SetBurst(n)
+		}
+		if !b.ruleLimiter.AllowN(time.Now(), n) {
+			return false, false
+		}
+	}
+	if !b.a.allowUDPRate(n) {
+		return false, false
+	}
+	if b.res != nil && b.remaining >= n {
+		b.remaining -= n
+		b.used += n
+		return true, false
+	}
+	b.flush()
+	ask := max(n, udpBudgetBatch)
+	r, err := b.a.reserveTraffic(ask, b.rate, true)
+	if r == nil && err == nil && ask > n {
+		// Remaining grant may be smaller than 60 KiB but still sufficient for this datagram.
+		r, err = b.a.reserveTraffic(n, b.rate, true)
+	}
+	if err != nil {
+		return false, true
+	}
+	if r == nil || r.n < n {
+		if r != nil {
+			r.finish(0)
+		}
+		return false, true
+	}
+	b.res = r
+	b.remaining = r.n - n
+	b.used = n
+	return true, false
+}
+
+func (b *udpBudget) refund(delta int) {
+	if delta <= 0 || b.res == nil {
+		return
+	}
+	if delta > b.used {
+		delta = b.used
+	}
+	b.used -= delta
+	b.remaining += delta
+}
+
+func (b *udpBudget) flush() {
+	if b.res != nil {
+		b.res.finish(b.used)
+		b.res = nil
+		b.remaining = 0
+		b.used = 0
+	}
 }

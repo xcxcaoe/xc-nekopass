@@ -21,6 +21,7 @@ const (
 	maxQUICPendingBytes      = 8 * 1024
 	quicPendingTTL           = 3 * time.Second
 	maxQUICSessionSCIDs      = 4
+	quicSessionQueueSize     = 256
 )
 
 type quicInboundRoute struct {
@@ -67,10 +68,10 @@ type quicSession struct {
 	reply        atomic.Pointer[quicReplyTarget]
 	scids        []string
 	rate         int64
-	queue        chan []byte
+	queue        chan udpPacket
 	ctx          context.Context
 	cancel       context.CancelFunc
-	last         atomic.Int64
+	activeFlag   atomic.Int32
 }
 
 type quicInboundListener struct {
@@ -82,7 +83,7 @@ type quicInboundListener struct {
 	cancel     context.CancelFunc
 	snapshot   atomic.Pointer[quicInboundSnapshot]
 
-	mu           sync.Mutex
+	mu           sync.RWMutex
 	sessions     map[quicPeerKey]*quicSession
 	dcids        map[string]*quicSession
 	dcidLens     map[int]int
@@ -274,6 +275,8 @@ func (e *Engine) configureQUICInbounds(c *pb.ControlMessage, restart bool) []str
 					bindErr = fmt.Errorf("port %d: %w", p, err)
 					break
 				}
+				_ = conn.SetReadBuffer(4 << 20)
+				_ = conn.SetWriteBuffer(4 << 20)
 				conns[p] = conn
 			}
 			if bindErr != nil {
@@ -346,7 +349,7 @@ func (l *quicInboundListener) lookupMigratedSessionLocked(pkt []byte, port int, 
 			continue
 		}
 		cand := l.dcids[string(pkt[1:1+cidLen])]
-		if cand == nil || cand.ctx.Err() != nil || !cand.route.account.valid() {
+		if cand == nil || cand.ctx.Err() != nil {
 			continue
 		}
 		// Require same client IP to prevent cross-peer session hijacking while
@@ -367,6 +370,27 @@ func (l *quicInboundListener) lookupMigratedSessionLocked(pkt []byte, port int, 
 	return nil
 }
 
+func (e *Engine) enqueueQUICPacket(session *quicSession, payload []byte) {
+	if session.ctx.Err() != nil {
+		return
+	}
+	charge := udpQueueCharge(len(payload))
+	if e.udpQueued.Add(charge) > maxQueuedUDPBytes {
+		e.udpQueued.Add(-charge)
+		return
+	}
+	packet := allocUDPPacket(payload)
+	select {
+	case session.queue <- packet:
+		if session.activeFlag.Load() == 0 {
+			session.activeFlag.Store(1)
+		}
+	default:
+		freeUDPPacket(packet)
+		e.udpQueued.Add(-charge)
+	}
+}
+
 func (e *Engine) readQUICPort(l *quicInboundListener, port int, conn *net.UDPConn) {
 	defer e.wg.Done()
 	defer func() {
@@ -384,35 +408,31 @@ func (e *Engine) readQUICPort(l *quicInboundListener, port int, conn *net.UDPCon
 		}
 		source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
 		key := quicPeerKey{port: port, source: source}
-		now := time.Now()
 
+		// Hot fast-path: RLock only, zero heap allocation, zero time.Now() syscall,
+		// zero Account mutex lock. Handles >99.9% of steady-state Hysteria2 packets.
+		l.mu.RLock()
+		if session := l.sessions[key]; session != nil {
+			e.enqueueQUICPacket(session, buffer[:n])
+			l.mu.RUnlock()
+			continue
+		}
+		l.mu.RUnlock()
+
+		now := time.Now()
 		l.mu.Lock()
 		if now.Sub(lastPrune) > time.Second {
 			l.prunePendingLocked(now)
 			lastPrune = now
 		}
 
-		// Fast path 1: exact (inbound port, client IP:port) session lookup.
+		// Re-check under write lock, then attempt QUIC 1-RTT DCID seamless migration.
 		session := l.sessions[key]
-		// Fast path 2: QUIC 1-RTT DCID migration across hopping ports / NAT source ports.
 		if session == nil {
 			session = l.lookupMigratedSessionLocked(buffer[:n], port, conn, source)
 		}
 		if session != nil {
-			if session.ctx.Err() == nil && session.route.account.valid() {
-				charge := udpQueueCharge(n)
-				if e.udpQueued.Add(charge) <= maxQueuedUDPBytes {
-					packet := append([]byte(nil), buffer[:n]...)
-					select {
-					case session.queue <- packet:
-						session.last.Store(now.UnixNano())
-					default:
-						e.udpQueued.Add(-charge)
-					}
-				} else {
-					e.udpQueued.Add(-charge)
-				}
-			}
+			e.enqueueQUICPacket(session, buffer[:n])
 			l.mu.Unlock()
 			continue
 		}
@@ -533,25 +553,16 @@ func (e *Engine) readQUICPort(l *quicInboundListener, port int, conn *net.UDPCon
 			peerIP:       peerIP,
 			activePort:   port,
 			activeSource: source,
-			queue:        make(chan []byte, 16),
+			queue:        make(chan udpPacket, quicSessionQueueSize),
 			ctx:          ctx,
 			cancel:       cancel,
 		}
 		session.reply.Store(&quicReplyTarget{conn: conn, source: source})
-		session.last.Store(now.UnixNano())
+		session.activeFlag.Store(1)
 		l.sessions[key] = session
 
 		for _, pkt := range packets {
-			charge := udpQueueCharge(len(pkt))
-			if e.udpQueued.Add(charge) <= maxQueuedUDPBytes {
-				select {
-				case session.queue <- pkt:
-				default:
-					e.udpQueued.Add(-charge)
-				}
-			} else {
-				e.udpQueued.Add(-charge)
-			}
+			e.enqueueQUICPacket(session, pkt)
 		}
 
 		e.wg.Add(1)
@@ -585,7 +596,8 @@ func (e *Engine) runQUICSession(s *quicSession) {
 		for {
 			select {
 			case p := <-s.queue:
-				e.udpQueued.Add(-udpQueueCharge(len(p)))
+				e.udpQueued.Add(-udpQueueCharge(len(p.data)))
+				freeUDPPacket(p)
 			default:
 				l.mu.Unlock()
 				a.removeIP(s.peerIP)
@@ -606,6 +618,8 @@ func (e *Engine) runQUICSession(s *quicSession) {
 		return
 	}
 	defer release()
+	tuneUDPConn(target, 8<<20)
+	_, directUDP := unwrapUDPConn(target)
 	s.rate = connectionRate(target, route.rule)
 	defer a.beginMeter(s.rate)()
 	defer target.Close()
@@ -617,29 +631,12 @@ func (e *Engine) runQUICSession(s *quicSession) {
 		timeout = time.Duration(cfg.UdpIdleTimeoutSeconds) * time.Second
 	}
 
-	reserve := func(n int) (*trafficReservation, bool) {
-		if s.ctx.Err() != nil || !a.valid() {
-			return nil, false
-		}
-		if limiter := route.runtime.limiter; limiter != nil {
-			if limiter.Burst() < n {
-				limiter.SetBurst(n)
-			}
-			if !limiter.AllowN(time.Now(), n) {
-				return nil, false
-			}
-		}
-		res, err := a.reserveUDP(n, s.rate)
-		if err != nil && err != errUDPRate {
-			s.cancel()
-		}
-		return res, err == nil
-	}
-
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		defer s.cancel()
+		downBudget := newUDPBudget(a, route.runtime.limiter, s.rate)
+		defer downBudget.flush()
 		buf := make([]byte, maxDatagram)
 		for {
 			n, err := target.Read(buf)
@@ -653,22 +650,33 @@ func (e *Engine) runQUICSession(s *quicSession) {
 					l.registerSessionSCID(s, string(scid))
 				}
 			}
-			reservation, ok := reserve(n)
+			ok, fatal := downBudget.consume(n)
 			if !ok {
+				if fatal {
+					return
+				}
 				continue
 			}
 			rt := s.reply.Load()
 			written, err := rt.conn.WriteToUDPAddrPort(buf[:n], rt.source)
-			reservation.finish(written)
+			if written < n {
+				downBudget.refund(n - written)
+			}
 			if err != nil {
 				return
 			}
 			count.Add(int64(written))
-			s.last.Store(time.Now().UnixNano())
+			if s.activeFlag.Load() == 0 {
+				s.activeFlag.Store(1)
+			}
 		}
 	}()
 	defer func() { s.cancel(); target.Close(); <-done }()
 
+	upBudget := newUDPBudget(a, route.runtime.limiter, s.rate)
+	defer upBudget.flush()
+
+	lastActive := time.Now()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
 	for {
@@ -676,20 +684,36 @@ func (e *Engine) runQUICSession(s *quicSession) {
 		case <-s.ctx.Done():
 			return
 		case <-tick.C:
-			if !a.billingAllowed(s.rate) || time.Since(time.Unix(0, s.last.Load())) > timeout || route.rule.EgressNodeId == 0 && route.rule.EgressGroupId == 0 && !e.targetAllowed(target) {
+			upBudget.flush()
+			if s.activeFlag.Swap(0) != 0 {
+				lastActive = time.Now()
+			}
+			if !a.billingAllowed(s.rate) || time.Since(lastActive) > timeout || route.rule.EgressNodeId == 0 && route.rule.EgressGroupId == 0 && !e.targetAllowed(target) {
 				return
 			}
 		case p := <-s.queue:
-			e.udpQueued.Add(-udpQueueCharge(len(p)))
-			reservation, ok := reserve(len(p))
+			n := len(p.data)
+			e.udpQueued.Add(-udpQueueCharge(n))
+			ok, fatal := upBudget.consume(n)
 			if !ok {
+				freeUDPPacket(p)
+				if fatal {
+					return
+				}
 				continue
 			}
-			_ = target.SetWriteDeadline(time.Now().Add(time.Second))
-			written, err := target.Write(p)
-			reservation.finish(written)
-			_ = target.SetWriteDeadline(time.Time{})
-			if err != nil || written != len(p) {
+			if !directUDP {
+				_ = target.SetWriteDeadline(time.Now().Add(time.Second))
+			}
+			written, err := target.Write(p.data)
+			freeUDPPacket(p)
+			if written < n {
+				upBudget.refund(n - written)
+			}
+			if !directUDP {
+				_ = target.SetWriteDeadline(time.Time{})
+			}
+			if err != nil || written != n {
 				return
 			}
 			count.Add(int64(written))

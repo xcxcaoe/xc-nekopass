@@ -422,3 +422,44 @@ func TestQUICPortHoppingAndDCIDMigration(t *testing.T) {
 		}
 	}
 }
+
+func TestUDPBudgetExactAccountingAndSmallGrantFallback(t *testing.T) {
+	st, err := OpenState(filepath.Join(t.TempDir(), "budget.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	// Grant only 4096 bytes (< udpBudgetBatch=60KiB) to verify fallback reservation and exact refund.
+	a := newAccount(9, DiskUser{Epoch: 1, Issued: 4096, Metered: true}, st)
+	if err := a.configure(&pb.UserPolicy{
+		Id:                 9,
+		Enabled:            true,
+		QuotaEpoch:         1,
+		Issued:             4096,
+		MeteringConfigured: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	b := newUDPBudget(a, nil, 10000) // 1.0x rate
+	for i := 0; i < 3; i++ {
+		ok, fatal := b.consume(1200)
+		if !ok || fatal {
+			t.Fatalf("packet %d should fit within 4096 grant, got ok=%v fatal=%v", i, ok, fatal)
+		}
+	}
+	// 4th 1200B packet exceeds remaining 496B grant -> must fail fatally.
+	if ok, fatal := b.consume(1200); ok || !fatal {
+		t.Fatalf("expected 4th packet to exhaust grant, got ok=%v fatal=%v", ok, fatal)
+	}
+	b.flush()
+
+	a.mu.Lock()
+	gotTraffic := a.disk.Traffic
+	gotCharged := a.disk.Charged
+	a.mu.Unlock()
+	if gotTraffic != 3600 || gotCharged != 3600 {
+		t.Fatalf("expected exact accounting 3600/3600, got traffic=%d charged=%d", gotTraffic, gotCharged)
+	}
+}

@@ -18,6 +18,51 @@ import (
 
 const maxDatagram = 65535
 const maxQueuedUDPBytes = 32 << 20
+const pooledUDPBufSize = 2048
+
+type udpPacket struct {
+	data   []byte
+	pooled bool
+}
+
+var udpBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, pooledUDPBufSize)
+		return &b
+	},
+}
+
+func allocUDPPacket(src []byte) udpPacket {
+	if len(src) <= pooledUDPBufSize {
+		bp := udpBufPool.Get().(*[]byte)
+		buf := (*bp)[:len(src)]
+		copy(buf, src)
+		return udpPacket{data: buf, pooled: true}
+	}
+	return udpPacket{data: append([]byte(nil), src...), pooled: false}
+}
+
+func freeUDPPacket(p udpPacket) {
+	if p.pooled && cap(p.data) == pooledUDPBufSize {
+		buf := p.data[:pooledUDPBufSize]
+		udpBufPool.Put(&buf)
+	}
+}
+
+func unwrapUDPConn(c net.Conn) (*net.UDPConn, bool) {
+	if bc, ok := c.(*billedConn); ok {
+		c = bc.Conn
+	}
+	u, ok := c.(*net.UDPConn)
+	return u, ok
+}
+
+func tuneUDPConn(c net.Conn, bufBytes int) {
+	if u, ok := unwrapUDPConn(c); ok && bufBytes > 0 {
+		_ = u.SetReadBuffer(bufBytes)
+		_ = u.SetWriteBuffer(bufBytes)
+	}
+}
 
 // Account for the queue entry and slice header even when a datagram has no
 // payload. Otherwise empty datagrams bypass the shared memory budget.
@@ -47,7 +92,7 @@ type udpAssociation struct {
 	rate     int64
 	listener *udpListener
 	source   netip.AddrPort
-	queue    chan []byte
+	queue    chan udpPacket
 	ctx      context.Context
 	cancel   context.CancelFunc
 	last     atomic.Int64
@@ -130,6 +175,8 @@ func (e *Engine) configureUDP(c *pb.ControlMessage) []string {
 			failures = append(failures, fmt.Sprintf("UDP rule %d: %v", id, err))
 			continue
 		}
+		_ = conn.SetReadBuffer(4 << 20)
+		_ = conn.SetWriteBuffer(4 << 20)
 		ctx, cancel := context.WithCancel(context.Background())
 		l := &udpListener{rule: r, runtime: newRuleRuntime(r), conn: conn, ctx: ctx, cancel: cancel, sessions: map[netip.AddrPort]*udpAssociation{}}
 		l.runtime.configureNode(e.nodeConfiguration())
@@ -204,7 +251,7 @@ func (e *Engine) readUDP(l *udpListener, a *Account, count *atomic.Int64) {
 				continue
 			}
 			ctx, cancel := context.WithCancel(l.ctx)
-			session = &udpAssociation{listener: l, source: source, queue: make(chan []byte, 8), ctx: ctx, cancel: cancel}
+			session = &udpAssociation{listener: l, source: source, queue: make(chan udpPacket, 128), ctx: ctx, cancel: cancel}
 			session.last.Store(time.Now().UnixNano())
 			l.sessions[source] = session
 			e.wg.Add(1)
@@ -213,11 +260,12 @@ func (e *Engine) readUDP(l *udpListener, a *Account, count *atomic.Int64) {
 		if session != nil {
 			charge := udpQueueCharge(n)
 			if e.udpQueued.Add(charge) <= maxQueuedUDPBytes {
-				packet := append([]byte{}, buffer[:n]...)
+				packet := allocUDPPacket(buffer[:n])
 				select {
 				case session.queue <- packet:
 					session.last.Store(time.Now().UnixNano())
 				default:
+					freeUDPPacket(packet)
 					e.udpQueued.Add(-charge)
 				}
 			} else {
@@ -281,7 +329,8 @@ func (e *Engine) runUDP(s *udpAssociation, a *Account, count *atomic.Int64) {
 		for {
 			select {
 			case p := <-s.queue:
-				e.udpQueued.Add(-udpQueueCharge(len(p)))
+				e.udpQueued.Add(-udpQueueCharge(len(p.data)))
+				freeUDPPacket(p)
 			default:
 				l.mu.Unlock()
 				a.removeIP(s.source.Addr().String())
@@ -298,6 +347,8 @@ func (e *Engine) runUDP(s *udpAssociation, a *Account, count *atomic.Int64) {
 		return
 	}
 	defer release()
+	tuneUDPConn(target, 8<<20)
+	_, directUDP := unwrapUDPConn(target)
 	s.rate = connectionRate(target, l.rule)
 	defer a.beginMeter(s.rate)()
 	defer target.Close()
@@ -342,16 +393,23 @@ func (e *Engine) runUDP(s *udpAssociation, a *Account, count *atomic.Int64) {
 				return
 			}
 		case p := <-s.queue:
-			e.udpQueued.Add(-udpQueueCharge(len(p)))
-			reservation, ok := e.reserveUDPPacket(s, a, len(p))
+			n := len(p.data)
+			e.udpQueued.Add(-udpQueueCharge(n))
+			reservation, ok := e.reserveUDPPacket(s, a, n)
 			if !ok {
+				freeUDPPacket(p)
 				continue
 			}
-			_ = target.SetWriteDeadline(time.Now().Add(time.Second))
-			written, err := target.Write(p)
+			if !directUDP {
+				_ = target.SetWriteDeadline(time.Now().Add(time.Second))
+			}
+			written, err := target.Write(p.data)
+			freeUDPPacket(p)
 			reservation.finish(written)
-			_ = target.SetWriteDeadline(time.Time{})
-			if err != nil || written != len(p) {
+			if !directUDP {
+				_ = target.SetWriteDeadline(time.Time{})
+			}
+			if err != nil || written != n {
 				return
 			}
 			count.Add(int64(written))

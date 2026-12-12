@@ -30,6 +30,7 @@ type Account struct {
 	policy          *pb.UserPolicy
 	limiter         *rate.Limiter
 	active          atomic.Int64
+	hasSpeedLimit   atomic.Bool
 	wanted          time.Time
 	fatal           error
 	ips             map[string]int
@@ -58,6 +59,9 @@ func (a *Account) configure(p *pb.UserPolicy) error {
 	limit := rate.Limit(p.SpeedBps)
 	if p.SpeedBps == 0 {
 		limit = rate.Inf
+		a.hasSpeedLimit.Store(false)
+	} else {
+		a.hasSpeedLimit.Store(true)
 	}
 	a.limiter.SetLimit(limit)
 	// About 10 ms of burst capacity, bounded to avoid large short transfers bypassing the cap.
