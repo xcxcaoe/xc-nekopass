@@ -47,14 +47,14 @@ curl -fsSL 'https://panel.example.com/tune-network.sh' | sh -s -- --rollback
 | 内存档位 | 适用规格 | `rmem_max` / `wmem_max` | `tcp_rmem` / `tcp_wmem` 上限 | `somaxconn` / `backlog` | `nf_conntrack_max` | `netdev_budget` |
 | --- | --- | --- | --- | --- | --- | --- |
 | 微型安全档 | `≤ 512 MB` | `8 MB` | `8 MB` | `4096` | `65536` | `450` |
-| 轻量性能档 | `513 MB – 1.2 GB` | `16 MB` | `16 MB` | `8192` | `131072` | `600` |
+| 轻量性能档 | `513 MB – 1.2 GB` | `32 MB` | `32 MB` | `8192` | `131072` | `600` |
 | 均衡加速档 | `1.2 GB – 4 GB` | `32 MB` | `32 MB` | `16384` | `262144` | `1200` |
 | 高吞吐旗舰档 | `> 4 GB` | `64 MB` | `64 MB` | `32768` | `524288` | `1600` |
 
 ## 核心优化项说明
 
-- **拥塞控制与精确 Pacing**：自动检测并启用 `bbr`（不可用时自动降级 `cubic`）+ `fq` 队列调度；除写入 `/etc/sysctl.d/99-zz-nekopass-net-tune.conf` 外，会通过 `tc qdisc replace` 对默认公网网卡实时生效，并注册轻量 `nekopass-qdisc.service` 防止机器重启后被默认网络脚本重置回 `fq_codel`。
-- **TCP 加速与抖动抑制**：关闭 `tcp_slow_start_after_idle`（消除空闲重发慢启动卡顿）、开启 `tcp_mtu_probing=1`（自动避开路径 MTU 黑洞）、设置 `tcp_notsent_lowat=16384`（降低发送队列膨胀）、开启双向 TFO（`tcp_fastopen=3`）与 `tcp_no_metrics_save=1`，并扩展临时出站端口范围至 `10240-65535`。
+- **拥塞控制与大流 Pacing**：自动检测并启用 `bbr`（不可用时自动降级 `cubic`）+ `fq flow_limit 2048 limit 20000` 队列调度（解除默认 `flow_limit 100p` 对高 RTT 大视频流的限流）；自动清理 `/etc/sysctl.conf` 冲突项，并通过 `tc qdisc replace` 对默认公网网卡实时生效，同时注册持久化启动项（systemd / OpenRC）防止重启被重置。
+- **高 RTT / 抗丢包 TCP 转发专项**：关闭 `tcp_slow_start_after_idle`（消除空闲重发慢启动卡顿）、保持 `tcp_notsent_lowat=4294967295`（彻底避免代理转发在高 RTT 大带宽流上触发 BBR `app_limited` 锁速）、关闭 `tcp_mtu_probing=0` / `tcp_autocorking=0` / `tcp_ecn=0`（避免高丢包链路误判 MTU 黑洞导致 MSS 崩塌与中间路由丢包）、启用 RACK-TLP 快速恢复（`tcp_recovery=1` / `tcp_dsack=1` / `tcp_frto=2`）与双向 TFO（`tcp_fastopen=3`），并扩展临时出站端口范围至 `10240-65535`。
 - **UDP / QUIC 吞吐与软中断优化**：按档位提升 `rmem`/`wmem`/`optmem_max` 与 `udp_rmem_min`/`udp_wmem_min`，合理增大 `netdev_budget` 与 `netdev_budget_usecs` 降低高并发收发包 CPU 占用；若内核已加载 `nf_conntrack`，同步调大连接跟踪表并缩短 `nf_conntrack_udp_timeout=30` / `nf_conntrack_udp_timeout_stream=180` 防止端口跳跃期间表项耗尽。
 - **Agent 资源与磁盘保护**：检测到 `nekopass-agent.service` 时自动写入 `LimitNOFILE=1048576`、`TasksMax=infinity`、`Nice=-5`、`OOMScoreAdjust=-200`（默认不主动重启服务以保证现网零中断，追加 `--restart-agent` 可立即重启生效）；同时限制 `systemd-journald` 日志上限为 `64M / 7 天`。
 

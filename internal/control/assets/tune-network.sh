@@ -1,13 +1,13 @@
 #!/bin/sh
 # Nekopass Adaptive TCP / UDP Network Tuning Script
-# Version: 1.1.0
+# Version: 1.2.0
 # POSIX sh compatible (supports Debian/Ubuntu/RHEL systemd and Alpine Linux OpenRC).
 # Safely detects memory, CPU, kernel, virtualization, and default network interface,
-# applies adaptive sysctl/qdisc/service tuning with automatic backup and one-click rollback.
+# applies high-RTT / loss-resilient adaptive sysctl/qdisc/service tuning with backup and rollback.
 
 set -eu
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.2.0"
 MODE="auto"
 DRY_RUN=0
 RESTART_AGENT=0
@@ -29,7 +29,7 @@ log_err()   { printf '[ERR]  %s\n' "$*" >&2; }
 
 usage() {
   cat <<'EOF'
-Nekopass 一键自适应 TCP / UDP 网络调优脚本 (v1.1.0)
+Nekopass 一键自适应 TCP / UDP 网络调优脚本 (v1.2.0)
 兼容 Debian / Ubuntu / CentOS (systemd) 与 Alpine Linux (OpenRC)
 
 用法:
@@ -247,12 +247,12 @@ if [ "$MEM_MB" -le 512 ]; then
   TCP_MEM="16384 24576 32768"
 elif [ "$MEM_MB" -le 1200 ]; then
   TIER_NAME="轻量性能档 (513MB-1.2GB RAM)"
-  RMEM_MAX=16777216
-  WMEM_MAX=16777216
-  TCP_RMEM_MAX=16777216
-  TCP_WMEM_MAX=16777216
-  TCP_RMEM_DEF=131072
-  TCP_WMEM_DEF=131072
+  RMEM_MAX=33554432
+  WMEM_MAX=33554432
+  TCP_RMEM_MAX=33554432
+  TCP_WMEM_MAX=33554432
+  TCP_RMEM_DEF=262144
+  TCP_WMEM_DEF=262144
   UDP_DEF=1048576
   TCP_DEF=524288
   OPTMEM_MAX=262144
@@ -263,7 +263,7 @@ elif [ "$MEM_MB" -le 1200 ]; then
   CONNTRACK_MAX=131072
   NETDEV_BUDGET=600
   NETDEV_BUDGET_USECS=8000
-  TCP_MEM="32768 49152 65536"
+  TCP_MEM="49152 65536 98304"
 elif [ "$MEM_MB" -le 4096 ]; then
   TIER_NAME="均衡加速档 (1.2GB-4GB RAM)"
   RMEM_MAX=33554432
@@ -373,16 +373,25 @@ net.core.netdev_max_backlog = ${NETDEV_BACKLOG}
 net.core.netdev_budget = ${NETDEV_BUDGET}
 net.core.netdev_budget_usecs = ${NETDEV_BUDGET_USECS}
 
-# TCP window autotuning, memory guardrails & latency smoothing
+# TCP window autotuning, high-RTT & loss-resilient forwarding settings
+# Note: keep tcp_notsent_lowat unlimited to avoid BBR app_limited stalls on high-RTT video streams,
+# and disable tcp_mtu_probing so lossy cross-region paths never collapse MSS down to 64 bytes.
 net.ipv4.tcp_rmem = 4096 ${TCP_RMEM_DEF} ${TCP_RMEM_MAX}
 net.ipv4.tcp_wmem = 4096 ${TCP_WMEM_DEF} ${TCP_WMEM_MAX}
 net.ipv4.tcp_mem = ${TCP_MEM}
+net.ipv4.tcp_moderate_rcvbuf = 1
+net.ipv4.tcp_adv_win_scale = 1
 net.ipv4.tcp_window_scaling = 1
 net.ipv4.tcp_sack = 1
+net.ipv4.tcp_dsack = 1
 net.ipv4.tcp_timestamps = 1
+net.ipv4.tcp_recovery = 1
+net.ipv4.tcp_frto = 2
 net.ipv4.tcp_slow_start_after_idle = 0
-net.ipv4.tcp_mtu_probing = 1
-net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_mtu_probing = 0
+net.ipv4.tcp_notsent_lowat = 4294967295
+net.ipv4.tcp_autocorking = 0
+net.ipv4.tcp_ecn = 0
 net.ipv4.tcp_fastopen = 3
 net.ipv4.tcp_no_metrics_save = 1
 net.ipv4.tcp_max_syn_backlog = ${SYN_BACKLOG}
@@ -439,11 +448,16 @@ fi
 TS="$(date +%Y%m%d-%H%M%S)"
 CUR_BACKUP="${BACKUP_BASE}/${TS}"
 mkdir -p "$CUR_BACKUP"
+[ -f /etc/sysctl.conf ] && cp -a /etc/sysctl.conf "${CUR_BACKUP}/sysctl.conf"
 [ -f "$SYSCTL_FILE" ] && cp -a "$SYSCTL_FILE" "${CUR_BACKUP}/99-zz-nekopass-net-tune.conf"
 [ -f "$AGENT_DROPIN_FILE" ] && cp -a "$AGENT_DROPIN_FILE" "${CUR_BACKUP}/99-net-tune.conf"
 [ -f "$JOURNAL_DROPIN_FILE" ] && cp -a "$JOURNAL_DROPIN_FILE" "${CUR_BACKUP}/99-nekopass-tune.conf"
 if [ -n "$DEF_IF" ]; then
   printf '%s %s\n' "$DEF_IF" "$BEFORE_IF_QDISC" > "${CUR_BACKUP}/prev_qdisc.txt"
+fi
+# Clean conflicting qdisc/cc overrides in /etc/sysctl.conf so 99-zz-nekopass-net-tune.conf stays authoritative
+if [ -f /etc/sysctl.conf ]; then
+  sed -i -E '/^[[:space:]]*net\.(core\.default_qdisc|ipv4\.tcp_congestion_control)[[:space:]]*=/d' /etc/sysctl.conf 2>/dev/null || true
 fi
 log_info "已备份现有调优前状态至: ${CUR_BACKUP}"
 
@@ -470,19 +484,24 @@ done < "$SYSCTL_FILE"
 log_ok "sysctl 参数已热生效：成功 ${APPLIED_COUNT} 项，跳过 ${SKIPPED_COUNT} 项（配置文件：${SYSCTL_FILE}）"
 
 # 7. Apply live qdisc on default interface and persist across reboot
+QDISC_ARGS="$TARGET_QDISC"
+if [ "$TARGET_QDISC" = "fq" ]; then
+  QDISC_ARGS="fq flow_limit 2048 limit 20000"
+fi
 if [ -n "$DEF_IF" ] && [ "$IS_CONTAINER" -eq 0 ] && command -v tc >/dev/null 2>&1; then
-  if tc qdisc replace dev "$DEF_IF" root "$TARGET_QDISC" 2>/dev/null; then
-    log_ok "已对网卡 ${DEF_IF} 实时生效队列调度: ${TARGET_QDISC}"
+  # shellcheck disable=SC2086
+  if tc qdisc replace dev "$DEF_IF" root $QDISC_ARGS 2>/dev/null || tc qdisc replace dev "$DEF_IF" root "$TARGET_QDISC" 2>/dev/null; then
+    log_ok "已对网卡 ${DEF_IF} 实时生效队列调度: ${QDISC_ARGS}"
     if has_systemd && [ -d /etc/systemd/system ]; then
       cat > "$QDISC_SERVICE_FILE" <<EOF
 [Unit]
-Description=Apply Nekopass adaptive qdisc (${TARGET_QDISC}) on default interface
+Description=Apply Nekopass adaptive qdisc (${QDISC_ARGS}) on default interface
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'IFACE=\$(ip -4 route show default 2>/dev/null | awk "{for(i=1;i<=NF;i++) if(\\\$i==\"dev\"){print \\\$(i+1); exit}}"); [ -n "\$IFACE" ] && tc qdisc replace dev "\$IFACE" root ${TARGET_QDISC} || true'
+ExecStart=/bin/sh -c 'IFACE=\$(ip -4 route show default 2>/dev/null | awk "{for(i=1;i<=NF;i++) if(\\\$i==\"dev\"){print \\\$(i+1); exit}}"); [ -n "\$IFACE" ] && (tc qdisc replace dev "\$IFACE" root ${QDISC_ARGS} 2>/dev/null || tc qdisc replace dev "\$IFACE" root ${TARGET_QDISC}) || true'
 RemainAfterExit=yes
 
 [Install]
@@ -495,7 +514,7 @@ EOF
       cat > "$OPENRC_QDISC_FILE" <<EOF
 #!/bin/sh
 IFACE=\$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if(\$i=="dev"){print \$(i+1); exit}}')
-[ -n "\$IFACE" ] && tc qdisc replace dev "\$IFACE" root ${TARGET_QDISC} 2>/dev/null || true
+[ -n "\$IFACE" ] && (tc qdisc replace dev "\$IFACE" root ${QDISC_ARGS} 2>/dev/null || tc qdisc replace dev "\$IFACE" root ${TARGET_QDISC} 2>/dev/null) || true
 EOF
       chmod +x "$OPENRC_QDISC_FILE"
       rc-update add local default >/dev/null 2>&1 || true

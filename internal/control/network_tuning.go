@@ -9,7 +9,7 @@ import (
 //go:embed assets/tune-network.sh
 var embeddedNetworkTuneScript string
 
-const networkTuneScriptVersion = "1.1.0"
+const networkTuneScriptVersion = "1.2.0"
 
 func (s *Server) networkTuneBaseURL(r *http.Request) string {
 	v, err := s.readSettings(r.Context())

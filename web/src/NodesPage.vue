@@ -101,7 +101,7 @@ async function syncGroupDNSNow() {
   })
 }
 async function copyInstall() { try { await copyText(installCommand.value); ElMessage.success('安装命令已复制') } catch { ElMessage.warning('复制失败，请手动选择复制') } }
-const tuneDialog = ref(false), tuneLoading = ref(false), tuneError = ref(''), tuneVersion = ref('1.1.0'), tuneScriptURL = ref('')
+const tuneDialog = ref(false), tuneLoading = ref(false), tuneError = ref(''), tuneVersion = ref('1.2.0'), tuneScriptURL = ref('')
 const tuneMode = ref<'auto' | 'tcp' | 'udp'>('auto'), tuneDryRun = ref(false), tuneRestartAgent = ref(false), tuneRollback = ref(false), tuneUseWget = ref(false)
 function shellSingleQuote(s: string): string { return "'" + s.replace(/'/g, "'\"'\"'") + "'" }
 const tuneArgs = computed(() => {
@@ -358,7 +358,7 @@ async function remove(kind: 'nodes' | 'node-groups', id: number) {
  </el-dialog>
  <el-dialog v-model="tuneDialog" :title="`一键自适应 TCP / UDP 网络调优 (v${tuneVersion})`" width="780px" top="4vh" class="managed-form-dialog">
   <el-alert v-if="tuneError" type="warning" show-icon :closable="false" class="security-banner" :title="tuneError" />
-  <p class="subtle management-intro"><strong>功能介绍：</strong>面向入口机、中转机与落地机的自适应 Linux 内核网络加速脚本（兼容 Debian/Ubuntu/CentOS systemd 与 Alpine Linux OpenRC）。脚本会自动探测服务器内存、CPU 核数、内核版本、虚拟化类型（KVM/物理机/容器）与默认公网网卡，按四档内存策略精准下发 <code>BBR + FQ</code>、自适应 TCP/UDP 缓冲区、关闭空闲慢启动、MTU 探测、低发送队列膨胀及高并发软中断预算；修改前自动备份，默认<strong>零中断热生效</strong>，并随时支持一键无损回滚。</p>
+  <p class="subtle management-intro"><strong>功能介绍：</strong>面向入口机、中转机与落地机的自适应 Linux 内核网络加速脚本（兼容 Debian/Ubuntu/CentOS systemd 与 Alpine Linux OpenRC）。脚本会自动探测服务器内存、CPU 核数、内核版本、虚拟化类型（KVM/物理机/容器）与默认公网网卡，按四档内存策略精准下发 <code>BBR + FQ (flow_limit=2048)</code>、自适应 TCP/UDP 缓冲区、关闭空闲慢启动、解除高 RTT 代理 <code>app_limited</code> 锁速、禁用高丢包 <code>mtu_probing</code> 防 MSS 崩塌及高并发软中断预算；修改前自动备份并清理冲突配置，默认<strong>零中断热生效</strong>，随时支持一键无损回滚。</p>
   <el-form label-position="top" v-loading="tuneLoading">
    <el-form-item label="选择调优模式">
     <el-radio-group v-model="tuneMode" :disabled="tuneRollback" data-testid="tune-mode-group">
@@ -366,7 +366,7 @@ async function remove(kind: 'nodes' | 'node-groups', id: number) {
      <el-radio-button value="tcp">仅优化 TCP（高并发 / 防晚高峰抖动）</el-radio-button>
      <el-radio-button value="udp">仅优化 UDP / QUIC（防丢包 / 降 CPU）</el-radio-button>
     </el-radio-group>
-    <span class="field-tip">{{ tuneRollback ? '当前已切换为「一键回滚模式」，将在目标机器上恢复最近一次调优前的 sysctl / qdisc / systemd 备份配置。' : tuneMode === 'tcp' ? '专注 TCP 转发加速：启用 BBR + 网卡实时 FQ pacing，关闭 tcp_slow_start_after_idle（消除空闲后慢启动卡顿），开启 tcp_mtu_probing 与 tcp_notsent_lowat=16384 降低晚高峰队列膨胀。' : tuneMode === 'udp' ? '专注 UDP / QUIC（Hysteria2 / TUIC）大吞吐与低 CPU：按内存分档拉大 rmem/wmem/optmem 与 udp_rmem_min，增大 netdev_budget 降低高流量软中断 CPU 占用，并优化 conntrack UDP 超时回收。' : '全栈均衡模式：同时应用 TCP 加速与 UDP/QUIC 高并发优化，适合同时承载 TCP 与 UDP 转发或暂不确定协议侧重的机器。' }}</span>
+    <span class="field-tip">{{ tuneRollback ? '当前已切换为「一键回滚模式」，将在目标机器上恢复最近一次调优前的 sysctl / qdisc / systemd 备份配置。' : tuneMode === 'tcp' ? '专注高 RTT / 抗丢包 TCP 转发加速：启用 BBR + 网卡实时 fq (flow_limit=2048)，保持 tcp_notsent_lowat 不限以彻底解除高 RTT 视频流 BBR app_limited 锁速，关闭 tcp_mtu_probing/autocorking/ecn 防止高丢包线路 MSS 崩塌，并关闭空闲慢启动。' : tuneMode === 'udp' ? '专注 UDP / QUIC（Hysteria2 / TUIC）大吞吐与低 CPU：按内存分档拉大 rmem/wmem/optmem 与 udp_rmem_min，增大 netdev_budget 降低高流量软中断 CPU 占用，并优化 conntrack UDP 超时回收。' : '全栈均衡模式：同时应用高 RTT TCP 加速与 UDP/QUIC 高并发优化，适合同时承载 TCP 与 UDP 转发或暂不确定协议侧重的机器。' }}</span>
    </el-form-item>
    <el-form-item label="执行选项">
     <div class="tune-options">
