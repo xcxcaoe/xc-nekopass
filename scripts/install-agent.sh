@@ -445,17 +445,39 @@ else
   chown -R "$SERVICE:$SERVICE" "$STATE_DIR" 2>/dev/null || true
   log 'setcap unavailable in this environment; OpenRC service will run as root to allow low-port binding.'
  fi
+ # Respect container/host hard NOFILE ceiling (e.g. unprivileged LXC) to avoid RC_ULIMIT errors.
+ OPENRC_NOFILE=1048576
+ HARD_NOFILE="$(ulimit -Hn 2>/dev/null || echo 65536)"
+ case "$HARD_NOFILE" in
+  unlimited) OPENRC_NOFILE=1048576 ;;
+  ''|*[!0-9]*) OPENRC_NOFILE=65536 ;;
+  *) if ((HARD_NOFILE < OPENRC_NOFILE)); then OPENRC_NOFILE=$HARD_NOFILE; fi ;;
+ esac
+ # Pre-create log file owned by the runtime user so supervise-daemon can open stdout/stderr after dropping privileges.
+ touch "/var/log/${SERVICE}.log"
+ chown "${RUN_USER}:${RUN_GROUP}" "/var/log/${SERVICE}.log" 2>/dev/null || true
+ chmod 640 "/var/log/${SERVICE}.log"
+ # Wrapper script loads agent.env reliably inside the supervised child without exposing secrets in process args.
+ RUNNER_BIN="$(dirname "$BIN")/${SERVICE}-run"
+ cat > "$WORK/agent-run.sh" <<WRAPPER
+#!/bin/sh
+set -eu
+set -a
+. "$ENV_FILE"
+set +a
+exec "$BIN" -state "$STATE_DIR/state.db"
+WRAPPER
+ install -m 755 "$WORK/agent-run.sh" "$RUNNER_BIN"
  cat > "$WORK/agent.openrc" <<OPENRC
 #!/sbin/openrc-run
 name="$SERVICE"
 description="Nekopass forwarding agent"
 supervisor="supervise-daemon"
-command="$BIN"
-command_args="-state $STATE_DIR/state.db"
+command="$RUNNER_BIN"
 command_user="${RUN_USER}:${RUN_GROUP}"
 respawn_delay=3
 respawn_max=0
-rc_ulimit="-n 1048576"
+rc_ulimit="-n ${OPENRC_NOFILE}"
 output_log="/var/log/${SERVICE}.log"
 error_log="/var/log/${SERVICE}.log"
 
@@ -472,10 +494,9 @@ start_pre() {
  mkdir -p "$STATE_DIR"
  chown "${RUN_USER}:${RUN_GROUP}" "$STATE_DIR" 2>/dev/null || true
  chmod 700 "$STATE_DIR"
- set -a
- . "$ENV_FILE"
- set +a
- export NEKOPASS_SERVER NEKOPASS_NODE_TOKEN
+ touch "/var/log/${SERVICE}.log"
+ chown "${RUN_USER}:${RUN_GROUP}" "/var/log/${SERVICE}.log" 2>/dev/null || true
+ chmod 640 "/var/log/${SERVICE}.log"
 }
 OPENRC
  install -m 755 "$WORK/agent.openrc" "$UNIT"
