@@ -104,6 +104,40 @@ ufw status
 # 示例：ufw allow 20530:20580/udp
 ```
 
+## Linux 入口机 TCP 晚高峰抗抖动调优（适用纯 TCP / 混合入口）
+
+在晚高峰高延迟、偶发丢包的跨境链路上，即使启用了 BBR，若默认缓冲仅 `208 KB`、队列停留在 `fq_codel` 或开启了空闲重置慢启动，仍会出现早晚速度落差大、交互卡顿。可在纯 TCP 入口机写入 `/etc/sysctl.d/99-zz-nekopass-tcp.conf`：
+
+```ini
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+
+# 取消短暂停顿后重走慢启动、开启 PMTU 黑洞探测、抑制发送队列积压抖动
+net.ipv4.tcp_slow_start_after_idle = 0
+net.ipv4.tcp_mtu_probing = 1
+net.ipv4.tcp_notsent_lowat = 16384
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_tw_reuse = 1
+net.ipv4.tcp_fin_timeout = 15
+net.core.somaxconn = 8192
+net.ipv4.tcp_max_syn_backlog = 8192
+net.core.netdev_max_backlog = 16384
+```
+
+应用并立即将主网卡队列切换为 `fq`（替换 `eth0` 为实际默认网卡名）：
+
+```bash
+sysctl -p /etc/sysctl.d/99-zz-nekopass-tcp.conf
+tc qdisc replace dev eth0 root fq
+```
+
+> **两跳加密隧道的低 CPU 选型**：若在 x86 节点间启用「全随机加密」，支持 AES-NI 硬件指令集的服务器优先选择 **`AES-256-GCM`**（硬件加速开销远低于纯软件 `ChaCha20-Poly1305`）。
+
 ## 节点检查更新与批量更新
 
 管理后台 **「节点管理」** 提供完整的版本检测与批量更新能力：

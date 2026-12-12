@@ -28,12 +28,15 @@ type Config struct {
 }
 
 type Status struct {
-	State       string   `json:"state"`
-	Error       string   `json:"error,omitempty"`
-	SyncedUnix  int64    `json:"synced_unix,omitempty"`
-	IPv4        []string `json:"ipv4,omitempty"`
-	IPv6        []string `json:"ipv6,omitempty"`
-	OnlineNodes int      `json:"online_nodes"`
+	State           string   `json:"state"`
+	Error           string   `json:"error,omitempty"`
+	SyncedUnix      int64    `json:"synced_unix,omitempty"`
+	IPv4            []string `json:"ipv4,omitempty"`
+	IPv6            []string `json:"ipv6,omitempty"`
+	OnlineNodes     int      `json:"online_nodes"`
+	StandbyFallback bool     `json:"standby_fallback,omitempty"`
+	UnhealthyNodes  int      `json:"unhealthy_nodes,omitempty"`
+	ExcludedNames   []string `json:"excluded_names,omitempty"`
 }
 
 func (c *Config) Normalize() {

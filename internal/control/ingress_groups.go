@@ -581,51 +581,47 @@ func (s *Server) syncSingleGroupDNS(ctx context.Context, groupID int64) error {
 	}
 	cutoff := time.Now().UTC().Add(-time.Duration(cfg.OfflineSeconds) * time.Second)
 	rows, err := s.Pool.Query(ctx, `
-		SELECT n.public_address, COALESCE(st.ipv4,''), COALESCE(st.ipv6,'')
+		SELECT n.name, m.role, n.public_address, COALESCE(st.ipv4,''), COALESCE(st.ipv6,''),
+		 COALESCE((ir.config->>'enabled')='true', false) AS probe_enabled,
+		 COALESCE(ir.status->>'state', '') AS probe_state,
+		 COALESCE((ir.status->>'reachable')::boolean, true) AS probe_reachable
 		FROM node_group_members m
 		JOIN nodes n ON n.id=m.node_id
 		LEFT JOIN node_ip_state st ON st.node_id=n.id
+		LEFT JOIN node_ip_recovery ir ON ir.node_id=n.id
 		WHERE m.group_id=$1 AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled AND n.last_seen>$2
 		ORDER BY n.id
 	`, groupID, cutoff)
 	if err != nil {
 		return err
 	}
-	var v4s, v6s []string
-	seenV4, seenV6 := map[string]bool{}, map[string]bool{}
-	online := 0
+	type candidate struct {
+		name string
+		role string
+		pub  string
+		ip4  string
+		ip6  string
+	}
+	var primary, standby []candidate
+	var excludedNames []string
+	unhealthy := 0
 	for rows.Next() {
-		var pub, ip4, ip6 string
-		if err = rows.Scan(&pub, &ip4, &ip6); err != nil {
+		var c candidate
+		var probeEnabled, probeReachable bool
+		var probeState string
+		if err = rows.Scan(&c.name, &c.role, &c.pub, &c.ip4, &c.ip6, &probeEnabled, &probeState, &probeReachable); err != nil {
 			rows.Close()
 			return err
 		}
-		online++
-		if p4 := net.ParseIP(strings.TrimSpace(ip4)); p4 != nil && p4.To4() != nil {
-			s4 := p4.String()
-			if !seenV4[s4] {
-				seenV4[s4] = true
-				v4s = append(v4s, s4)
-			}
-		} else if pp := net.ParseIP(strings.TrimSpace(pub)); pp != nil && pp.To4() != nil {
-			s4 := pp.String()
-			if !seenV4[s4] {
-				seenV4[s4] = true
-				v4s = append(v4s, s4)
-			}
+		if probeEnabled && (probeState == "unreachable" || probeState == "changing" || probeState == "waiting" || (!probeReachable && probeState != "" && probeState != "disabled" && probeState != "checking" && probeState != "pending")) {
+			unhealthy++
+			excludedNames = append(excludedNames, c.name)
+			continue
 		}
-		if p6 := net.ParseIP(strings.TrimSpace(ip6)); p6 != nil && p6.To4() == nil {
-			s6 := p6.String()
-			if !seenV6[s6] {
-				seenV6[s6] = true
-				v6s = append(v6s, s6)
-			}
-		} else if pp := net.ParseIP(strings.TrimSpace(pub)); pp != nil && pp.To4() == nil {
-			s6 := pp.String()
-			if !seenV6[s6] {
-				seenV6[s6] = true
-				v6s = append(v6s, s6)
-			}
+		if c.role == "standby" {
+			standby = append(standby, c)
+		} else {
+			primary = append(primary, c)
 		}
 	}
 	if err = rows.Err(); err != nil {
@@ -633,6 +629,45 @@ func (s *Server) syncSingleGroupDNS(ctx context.Context, groupID int64) error {
 		return err
 	}
 	rows.Close()
+
+	selected := primary
+	standbyFallback := false
+	if len(selected) == 0 && len(standby) > 0 {
+		selected = standby
+		standbyFallback = true
+	}
+
+	var v4s, v6s []string
+	seenV4, seenV6 := map[string]bool{}, map[string]bool{}
+	online := len(selected)
+	for _, c := range selected {
+		if p4 := net.ParseIP(strings.TrimSpace(c.ip4)); p4 != nil && p4.To4() != nil {
+			s4 := p4.String()
+			if !seenV4[s4] {
+				seenV4[s4] = true
+				v4s = append(v4s, s4)
+			}
+		} else if pp := net.ParseIP(strings.TrimSpace(c.pub)); pp != nil && pp.To4() != nil {
+			s4 := pp.String()
+			if !seenV4[s4] {
+				seenV4[s4] = true
+				v4s = append(v4s, s4)
+			}
+		}
+		if p6 := net.ParseIP(strings.TrimSpace(c.ip6)); p6 != nil && p6.To4() == nil {
+			s6 := p6.String()
+			if !seenV6[s6] {
+				seenV6[s6] = true
+				v6s = append(v6s, s6)
+			}
+		} else if pp := net.ParseIP(strings.TrimSpace(c.pub)); pp != nil && pp.To4() == nil {
+			s6 := pp.String()
+			if !seenV6[s6] {
+				seenV6[s6] = true
+				v6s = append(v6s, s6)
+			}
+		}
+	}
 
 	if !cfg.IPv4 {
 		v4s = nil
@@ -642,14 +677,21 @@ func (s *Server) syncSingleGroupDNS(ctx context.Context, groupID int64) error {
 	}
 
 	st := groupdns.Status{
-		OnlineNodes: online,
-		IPv4:        v4s,
-		IPv6:        v6s,
-		SyncedUnix:  time.Now().Unix(),
+		OnlineNodes:     online,
+		IPv4:            v4s,
+		IPv6:            v6s,
+		SyncedUnix:      time.Now().Unix(),
+		StandbyFallback: standbyFallback,
+		UnhealthyNodes:  unhealthy,
+		ExcludedNames:   excludedNames,
 	}
 	if online == 0 {
 		st.State = "skipped"
-		st.Error = "当前无在线入口节点，已跳过同步以防清空解析"
+		if unhealthy > 0 {
+			st.Error = fmt.Sprintf("当前无健康入口节点（已自动摘除 %d 台连通性异常节点：%s），已跳过同步以防清空解析", unhealthy, strings.Join(excludedNames, "、"))
+		} else {
+			st.Error = "当前无在线入口节点，已跳过同步以防清空解析"
+		}
 		sb, _ := json.Marshal(st)
 		_, _ = s.Pool.Exec(ctx, "UPDATE node_groups SET dns_status=$2 WHERE id=$1", groupID, sb)
 		return errors.New(st.Error)

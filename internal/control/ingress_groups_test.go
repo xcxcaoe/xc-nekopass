@@ -433,3 +433,90 @@ func TestIngressGroupAutoRuleMigrationAndConflictPrevention(t *testing.T) {
 		t.Fatalf("expected one-click migrate-rules migrated_count=1, got %s", migRes.Body.String())
 	}
 }
+
+func TestIngressGroupDNSHealthProbeAndStandbyFailover(t *testing.T) {
+	f := newSecurityFixture(t)
+	ctx := context.Background()
+
+	var lastPayload struct {
+		IPv4 []string `json:"ipv4"`
+	}
+	webhook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer r.Body.Close()
+		_ = json.NewDecoder(r.Body).Decode(&lastPayload)
+		w.WriteHeader(200)
+	}))
+	defer webhook.Close()
+
+	var primaryID, standbyID int64
+	k1, k2 := Secret(), Secret()
+	if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,public_address,token_hash,token,enabled,ingress_enabled,last_seen) VALUES($1,'203.0.113.11',$2,$3,true,true,now()) RETURNING id", "pri-"+Secret()[:6], Hash(k1), k1).Scan(&primaryID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,public_address,token_hash,token,enabled,ingress_enabled,last_seen) VALUES($1,'203.0.113.22',$2,$3,true,true,now()) RETURNING id", "stb-"+Secret()[:6], Hash(k2), k2).Scan(&standbyID); err != nil {
+		t.Fatal(err)
+	}
+	defer f.p.Exec(ctx, "DELETE FROM nodes WHERE id=ANY($1)", []int64{primaryID, standbyID})
+
+	dnsCfg, _ := json.Marshal(map[string]any{
+		"enabled":         true,
+		"provider":        "webhook",
+		"record_name":     "ha.example.com",
+		"webhook_url":     webhook.URL,
+		"ipv4":            true,
+		"ipv6":            false,
+		"ttl":             60,
+		"offline_seconds": 30,
+	})
+	var groupID int64
+	if err := f.p.QueryRow(ctx, "INSERT INTO node_groups(name,group_kind,enabled,dns_config) VALUES($1,'ingress',true,$2) RETURNING id", "ha-"+Secret()[:6], dnsCfg).Scan(&groupID); err != nil {
+		t.Fatal(err)
+	}
+	defer f.p.Exec(ctx, "DELETE FROM node_groups WHERE id=$1", groupID)
+
+	if _, err := f.p.Exec(ctx, "INSERT INTO node_group_members(group_id,node_id,role,weight) VALUES($1,$2,'active',1),($1,$3,'standby',1)", groupID, primaryID, standbyID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Primary healthy -> only primary IP published, standby stays hidden from public DNS.
+	if err := f.s.syncSingleGroupDNS(ctx, groupID); err != nil {
+		t.Fatalf("sync primary healthy failed: %v", err)
+	}
+	if len(lastPayload.IPv4) != 1 || lastPayload.IPv4[0] != "203.0.113.11" {
+		t.Fatalf("expected only primary IP 203.0.113.11 in DNS, got %v", lastPayload.IPv4)
+	}
+
+	// 2. Primary connectivity probe becomes unreachable -> auto-excluded & standby automatically takes over.
+	if _, err := f.p.Exec(ctx, `INSERT INTO node_ip_recovery(node_id,generation,config,status,status_received_at) VALUES($1,1,'{"enabled":true}'::jsonb,'{"state":"unreachable","reachable":false,"failures":3}'::jsonb,now())`, primaryID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.syncSingleGroupDNS(ctx, groupID); err != nil {
+		t.Fatalf("sync standby failover failed: %v", err)
+	}
+	if len(lastPayload.IPv4) != 1 || lastPayload.IPv4[0] != "203.0.113.22" {
+		t.Fatalf("expected standby IP 203.0.113.22 after primary unreachable, got %v", lastPayload.IPv4)
+	}
+	var stRaw []byte
+	if err := f.p.QueryRow(ctx, "SELECT dns_status FROM node_groups WHERE id=$1", groupID).Scan(&stRaw); err != nil {
+		t.Fatal(err)
+	}
+	var st struct {
+		StandbyFallback bool `json:"standby_fallback"`
+		UnhealthyNodes  int  `json:"unhealthy_nodes"`
+	}
+	_ = json.Unmarshal(stRaw, &st)
+	if !st.StandbyFallback || st.UnhealthyNodes != 1 {
+		t.Fatalf("expected standby_fallback=true and unhealthy_nodes=1, got %+v", st)
+	}
+
+	// 3. Primary recovers -> automatically switches back to primary IP and hides standby again.
+	if _, err := f.p.Exec(ctx, `UPDATE node_ip_recovery SET status='{"state":"healthy","reachable":true,"failures":0}'::jsonb, status_received_at=now() WHERE node_id=$1`, primaryID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.syncSingleGroupDNS(ctx, groupID); err != nil {
+		t.Fatalf("sync primary recovery failed: %v", err)
+	}
+	if len(lastPayload.IPv4) != 1 || lastPayload.IPv4[0] != "203.0.113.11" {
+		t.Fatalf("expected recovery back to primary IP 203.0.113.11, got %v", lastPayload.IPv4)
+	}
+}
