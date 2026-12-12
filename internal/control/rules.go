@@ -264,17 +264,20 @@ func putRule(ctx context.Context, tx pgx.Tx, actor store.User, id int64, in Rule
 		if !allowed {
 			return 0, errors.New("用户没有此入口节点的权限")
 		}
-		var denyUDP bool
-		if e := tx.QueryRow(ctx, "SELECT ingress_enabled,deny_udp_ingress_creation FROM nodes WHERE id=$1", in.NodeID).Scan(&allowed, &denyUDP); e != nil {
+		var denyTCP, denyUDP bool
+		if e := tx.QueryRow(ctx, "SELECT ingress_enabled,deny_tcp_ingress,deny_udp_ingress_creation FROM nodes WHERE id=$1", in.NodeID).Scan(&allowed, &denyTCP, &denyUDP); e != nil {
 			return 0, e
 		}
 		if !allowed {
 			return 0, errors.New("此节点未启用入口功能，只能选择其他入口")
 		}
-		// This is an admission policy: existing UDP rules on this ingress remain usable.
-		// Copies, TCP-to-UDP changes and moves from another ingress need new admission.
+		// This is an admission policy: existing rules on this ingress remain editable in place.
+		// Copies, protocol switches and moves from another ingress need new admission.
 		if denyUDP && in.Protocol == "udp" && !(id != 0 && oldNodeID == in.NodeID && oldProtocol == "udp") {
-			return 0, errors.New("此节点禁止创建新的 UDP 入站规则，请选择其他入口")
+			return 0, errors.New("此节点禁止创建新的 UDP 入站规则（当前为「仅转发 TCP」模式），请选择其他入口")
+		}
+		if denyTCP && in.Protocol == "tcp" && !(id != 0 && oldNodeID == in.NodeID && oldProtocol == "tcp") {
+			return 0, errors.New("此节点禁止创建新的 TCP 入站规则（当前为「仅转发 UDP」模式），请选择其他入口")
 		}
 		if in.EgressGroupID != 0 {
 			if e := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM user_node_groups ug JOIN node_groups g ON g.id=ug.group_id AND g.enabled JOIN node_group_members m ON m.group_id=g.id AND m.role<>'disabled' JOIN nodes n ON n.id=m.node_id AND n.enabled AND n.tunnel_exit_enabled JOIN node_tunnel_links l ON l.egress_node_id=n.id AND l.ingress_node_id=$2 JOIN user_nodes un ON un.node_id=n.id AND un.user_id=$1 WHERE ug.user_id=$1 AND ug.group_id=$3 AND n.id<>$2 AND ($4='udp' OR n.tunnel_protocol NOT IN ('plain_udp','dtls_udp','random_udp')))`, in.UserID, in.NodeID, in.EgressGroupID, in.Protocol).Scan(&allowed); e != nil {
@@ -419,7 +422,9 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
  WHEN r.node_id IS NOT NULL AND ((r.tls_inbound_id IS NOT NULL AND n.protocol_version<21) OR (r.tls_inbound_id IS NOT NULL AND r.protocol='udp' AND n.protocol_version<$6) OR (r.origin_tls->>'enabled'='true' AND n.protocol_version<20)) THEN 'upgrade_required'
  WHEN r.ingress_group_id IS NOT NULL AND r.listen_port=0 AND r.protocol='udp' AND igc.min_proto<$6 THEN 'upgrade_required'
  WHEN r.node_id IS NOT NULL AND r.protocol='udp' AND n.deny_udp_ingress_creation THEN 'udp_disabled'
- WHEN r.ingress_group_id IS NOT NULL AND r.protocol='udp' AND igc.udp_allowed_count=0 THEN 'udp_disabled'
+ WHEN r.node_id IS NOT NULL AND r.protocol='tcp' AND n.deny_tcp_ingress THEN 'tcp_disabled'
+ WHEN r.ingress_group_id IS NOT NULL AND r.protocol='udp' AND (ig.ingress_protocol_mode='tcp_only' OR igc.udp_allowed_count=0) THEN 'udp_disabled'
+ WHEN r.ingress_group_id IS NOT NULL AND r.protocol='tcp' AND (ig.ingress_protocol_mode='udp_only' OR igc.tcp_allowed_count=0) THEN 'tcp_disabled'
  WHEN r.node_id IS NOT NULL AND r.tls_inbound_id IS NULL AND n.tls_inbound_only AND r.protocol='tcp' THEN 'tls_required'
  WHEN r.ingress_group_id IS NOT NULL AND r.listen_port=0 AND ig.ingress_tls_port=0 AND r.protocol IN ('tcp','udp') THEN 'tls_required'
  WHEN r.tls_inbound_id IS NOT NULL AND ti.config->>'enabled'<>'true' THEN 'inbound_disabled'
@@ -452,6 +457,7 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
  LEFT JOIN LATERAL (
   SELECT count(*) AS usable_count,
    count(*) FILTER(WHERE mn.last_seen>now()-interval '12 seconds') AS online_count,
+   count(*) FILTER(WHERE NOT mn.deny_tcp_ingress) AS tcp_allowed_count,
    count(*) FILTER(WHERE NOT mn.deny_udp_ingress_creation) AS udp_allowed_count,
    COALESCE(MIN(mn.protocol_version),0) AS min_proto,
    COALESCE(MIN(mn.ingress_rate),0) AS min_ingress_rate,

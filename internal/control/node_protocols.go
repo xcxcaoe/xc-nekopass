@@ -13,7 +13,9 @@ import (
 type NodeProtocolsInput struct {
 	NodeBandwidth
 	Mux                    *tunnel.MuxConfig   `json:"mux,omitempty"`
+	DenyTCPIngress         *bool               `json:"deny_tcp_ingress,omitempty"`
 	DenyUDPIngressCreation *bool               `json:"deny_udp_ingress_creation,omitempty"`
+	IngressProtocolMode    *string             `json:"ingress_protocol_mode,omitempty"`
 	IngressMultiplier      *billing.Rate       `json:"ingress_multiplier,omitempty"`
 	EgressMultiplier       *billing.Rate       `json:"egress_multiplier,omitempty"`
 	TLS                    *TunnelTLSConfig    `json:"tls"`
@@ -74,11 +76,14 @@ func loadNodeInput(ctx context.Context, db interface {
 	}
 	v.IngressMultiplier = &ingressRate
 	v.EgressMultiplier = &egressRate
-	var denyUDP bool
-	if err = db.QueryRow(ctx, "SELECT udp_idle_timeout_seconds,deny_udp_ingress_creation FROM nodes WHERE id=$1", id).Scan(&v.UDPIdleTimeoutSeconds, &denyUDP); err != nil {
+	var denyTCP, denyUDP bool
+	if err = db.QueryRow(ctx, "SELECT udp_idle_timeout_seconds,deny_tcp_ingress,deny_udp_ingress_creation FROM nodes WHERE id=$1", id).Scan(&v.UDPIdleTimeoutSeconds, &denyTCP, &denyUDP); err != nil {
 		return v, hash, err
 	}
+	v.DenyTCPIngress = &denyTCP
 	v.DenyUDPIngressCreation = &denyUDP
+	mode := ingressProtocolModeFromFlags(denyTCP, denyUDP)
+	v.IngressProtocolMode = &mode
 	if err = v.NodeBandwidth.load(ctx, db, id); err != nil {
 		return v, hash, err
 	}

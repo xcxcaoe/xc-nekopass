@@ -143,6 +143,17 @@ func (e *Engine) configureTLSInbounds(c *pb.ControlMessage, restart bool) []stri
 				snapshot.names[name] = route
 			}
 		}
+		if len(snapshot.routes) == 0 {
+			if l != nil {
+				l.cancel()
+				l.ln.Close()
+				for _, r := range old.routes {
+					r.l.cancel()
+				}
+				delete(e.tlsInbounds, id)
+			}
+			continue
+		}
 		if old != nil {
 			for id, r := range old.routes {
 				if snapshot.routes[id] != r {

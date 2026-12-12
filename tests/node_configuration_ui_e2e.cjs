@@ -46,8 +46,8 @@ const server=http.createServer((req,res)=>{
   assert.equal(await parent.getByText('安全性',{exact:true}).count(),0);
   assert.equal(await parent.getByRole('button',{name:'安全性设置',exact:true}).locator('..').getByRole('button',{name:'编辑传输协议',exact:true}).count(),1);
   assert.equal(await field(parent,'作为出口节点').getByRole('switch').getAttribute('aria-checked'),'false');
-  assert.equal(await parent.getByTestId('deny-udp-ingress-creation').getByRole('checkbox').isChecked(),false);
-  await parent.getByTestId('deny-udp-ingress-creation').click();
+  assert.equal(await parent.getByTestId('ingress-mode-both').getByRole('radio').isChecked(),true);
+  await parent.getByTestId('ingress-mode-tcp-only').click();
   assert.equal(await parent.getByTestId('client-tcp-brutal-enabled').getByRole('switch').getAttribute('aria-checked'),'false');await parent.getByTestId('client-tcp-brutal-enabled').click();
   await input(parent,'上行带宽').fill('200');await input(parent,'下行带宽').fill('1000');
   assert.equal(await parent.getByText('请填写准确的带宽数值，填写高于实际带宽的数值会导致大幅丢包和延迟',{exact:true}).isVisible(),true);
@@ -117,12 +117,14 @@ const server=http.createServer((req,res)=>{
   const body=writes[0].body;assert.equal(body.name,'已编辑但未保存');assert.equal(body.ingress_enabled,false);assert.equal(body.tunnel_exit_enabled,false);assert.equal(body.tunnel_security,'tls');assert.equal(body.tunnel_transport,'h2');
   assert.equal(body.client_tcp_brutal_enabled,true);assert.equal(body.bandwidth_up_mbps,200);assert.equal(body.bandwidth_down_mbps,1000);assert.equal(body.brutal_enabled,true);
   assert.equal(body.deny_udp_ingress_creation,true);
+  assert.equal(body.deny_tcp_ingress,false);
+  assert.equal(body.ingress_protocol_mode,'tcp_only');
   assert.equal(body.ingress_multiplier,'0');assert.equal(body.egress_multiplier,'1.2345');
   assert.equal(body.tls.client_sni,'final.example.test');assert.equal(body.tls.path,'/custom/stream');assert.equal(body.tls.host,'stream.example.test');assert.equal(body.tls.pool_size,3);assert.equal(body.tls.public_port,32443);assert.equal(body.tls.dns_credentials.api_token,'fixture');assert.equal(body.tls.fallback_url,'https://fallback.example.test');assert.equal(body.tls.padding_enabled,true);assert.deepEqual(body.mux,{enabled:true,max_connections:3,max_streams:48,idle_timeout_seconds:60});assert.deepEqual(body.tls.padding_scheme,policy.split('\n'));
   await parent.getByRole('button',{name:'关闭',exact:true}).click();
   await page.getByRole('button',{name:'添加节点',exact:true}).click();parent=page.getByRole('dialog',{name:'添加节点',exact:true});
   assert.equal(await input(parent,'入口流量倍率').inputValue(),'1');assert.equal(await input(parent,'出口流量倍率').inputValue(),'0');
-  assert.equal(await parent.getByTestId('deny-udp-ingress-creation').getByRole('checkbox').isChecked(),false);
+  assert.equal(await parent.getByTestId('ingress-mode-both').getByRole('radio').isChecked(),true);
   assert.equal(await parent.getByTestId('client-tcp-brutal-enabled').getByRole('switch').getAttribute('aria-checked'),'false');
   await input(parent,'节点名称').fill('新建配置测试');await transport('h2');assert.equal(writes.length,1);assert.equal(await parent.getByTestId('node-security-summary').innerText(),'不加密');
   await parent.getByRole('button',{name:'保存并下发',exact:true}).click();await page.getByText('节点已创建，密钥已填入下方',{exact:true}).waitFor();

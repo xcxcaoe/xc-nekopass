@@ -21,7 +21,9 @@ import (
 
 func (s *Server) ruleIngressGroups(w http.ResponseWriter, r *http.Request) {
 	u := ruleActor(r)
-	rows, err := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,
+	rows, err := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.ingress_protocol_mode,
+ COALESCE(g.ingress_protocol_mode='udp_only' OR BOOL_OR(n.deny_tcp_ingress),false) AS deny_tcp_ingress,
+ COALESCE(g.ingress_protocol_mode='tcp_only' OR BOOL_OR(n.deny_udp_ingress_creation),false) AS deny_udp_ingress_creation,
  COALESCE(BOOL_AND(n.allow_direct),false) AS allow_direct,
  COALESCE((SELECT count(*) FROM node_group_members m2 JOIN user_nodes un2 ON un2.node_id=m2.node_id AND un2.user_id=$1 JOIN nodes n2 ON n2.id=m2.node_id AND n2.enabled AND n2.ingress_enabled WHERE m2.group_id=g.id AND m2.role<>'disabled'),0) AS member_count,
  COALESCE((SELECT count(*) FROM node_group_members m2 JOIN user_nodes un2 ON un2.node_id=m2.node_id AND un2.user_id=$1 JOIN nodes n2 ON n2.id=m2.node_id AND n2.enabled AND n2.ingress_enabled WHERE m2.group_id=g.id AND m2.role<>'disabled' AND n2.last_seen>now()-interval '12 seconds'),0) AS online_count,
@@ -34,7 +36,7 @@ func (s *Server) ruleIngressGroups(w http.ResponseWriter, r *http.Request) {
  JOIN user_nodes un ON un.node_id=m.node_id AND un.user_id=$1
  JOIN nodes n ON n.id=m.node_id AND n.enabled AND n.ingress_enabled
  WHERE g.enabled
- GROUP BY g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.sort_order
+ GROUP BY g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.ingress_protocol_mode,g.sort_order
  ORDER BY g.sort_order,g.id`, u.ID)
 	s.sendRows(w, rows, err)
 }
@@ -139,12 +141,14 @@ func (s *Server) redeemGroupInstall(ctx context.Context, tx pgx.Tx, r *http.Requ
 		}
 	}
 
-	var groupName string
+	var groupName, groupKind, groupProtocolMode string
 	var tlsPort int
 	var groupTLSOnly bool
-	if e = tx.QueryRow(ctx, "SELECT name,ingress_tls_port,tls_inbound_only FROM node_groups WHERE id=$1 FOR UPDATE", groupID).Scan(&groupName, &tlsPort, &groupTLSOnly); e != nil {
+	if e = tx.QueryRow(ctx, "SELECT name,ingress_tls_port,tls_inbound_only,group_kind,ingress_protocol_mode FROM node_groups WHERE id=$1 FOR UPDATE", groupID).Scan(&groupName, &tlsPort, &groupTLSOnly, &groupKind, &groupProtocolMode); e != nil {
 		return nil, 500, "", e
 	}
+	groupDenyTCP, groupDenyUDP, _ := flagsFromIngressProtocolMode(groupProtocolMode)
+	syncGroupMode := groupKind == "ingress" || (groupKind == "hybrid" && groupProtocolMode != "both")
 
 	// Idempotent re-run or smooth onboarding on an already registered node.
 	if currentToken != "" {
@@ -161,6 +165,11 @@ func (s *Server) redeemGroupInstall(ctx context.Context, tx pgx.Tx, r *http.Requ
 			}
 			if _, e = tx.Exec(ctx, "UPDATE nodes SET enabled=true,ingress_enabled=true,tls_inbound_only=(tls_inbound_only OR $2) WHERE id=$1", existingID, tlsPort > 0 && groupTLSOnly); e != nil {
 				return nil, 500, "", e
+			}
+			if syncGroupMode {
+				if _, e = tx.Exec(ctx, "UPDATE nodes SET deny_tcp_ingress=$2,deny_udp_ingress_creation=$3 WHERE id=$1", existingID, groupDenyTCP, groupDenyUDP); e != nil {
+					return nil, 500, "", e
+				}
 			}
 			if _, e = tx.Exec(ctx, `INSERT INTO node_group_members(group_id,node_id,weight,role) VALUES($1,$2,1,'active') ON CONFLICT DO NOTHING`, groupID, existingID); e != nil {
 				return nil, 500, "", e
@@ -244,6 +253,11 @@ func (s *Server) redeemGroupInstall(ctx context.Context, tx pgx.Tx, r *http.Requ
 			if _, e = tx.Exec(ctx, "UPDATE nodes SET enabled=true,ingress_enabled=true,tls_inbound_only=(tls_inbound_only OR $2) WHERE id=$1", reuseID, tlsPort > 0 && groupTLSOnly); e != nil {
 				return nil, 500, "", e
 			}
+			if syncGroupMode {
+				if _, e = tx.Exec(ctx, "UPDATE nodes SET deny_tcp_ingress=$2,deny_udp_ingress_creation=$3 WHERE id=$1", reuseID, groupDenyTCP, groupDenyUDP); e != nil {
+					return nil, 500, "", e
+				}
+			}
 			if tlsPort > 0 {
 				if e = ensureNodeTLSInboundPort(ctx, tx, reuseID, tlsPort); e != nil {
 					return nil, 500, "", e
@@ -287,7 +301,7 @@ func (s *Server) redeemGroupInstall(ctx context.Context, tx pgx.Tx, r *http.Requ
 	}
 
 	var nodeID int64
-	if e = tx.QueryRow(ctx, `INSERT INTO nodes(name,public_address,enabled,ingress_enabled,allow_direct,tls_inbound_only,token,token_hash) VALUES($1,$2,true,true,true,$3,$4,$5) RETURNING id`, nodeName, ip, tlsPort > 0 && groupTLSOnly, nodeToken, Hash(nodeToken)).Scan(&nodeID); e != nil {
+	if e = tx.QueryRow(ctx, `INSERT INTO nodes(name,public_address,enabled,ingress_enabled,allow_direct,tls_inbound_only,deny_tcp_ingress,deny_udp_ingress_creation,token,token_hash) VALUES($1,$2,true,true,true,$3,$4,$5,$6,$7) RETURNING id`, nodeName, ip, tlsPort > 0 && groupTLSOnly, syncGroupMode && groupDenyTCP, syncGroupMode && groupDenyUDP, nodeToken, Hash(nodeToken)).Scan(&nodeID); e != nil {
 		return nil, 500, "", e
 	}
 	if _, e = tx.Exec(ctx, `INSERT INTO node_group_members(group_id,node_id,weight,role) VALUES($1,$2,1,'active') ON CONFLICT DO NOTHING`, groupID, nodeID); e != nil {
@@ -663,22 +677,24 @@ func (s *Server) syncSingleGroupDNS(ctx context.Context, groupID int64) error {
 func validateAndPrepareIngressGroupRule(ctx context.Context, tx pgx.Tx, in *RuleInput, id, oldIngressGroupID int64, oldProtocol string) error {
 	var groupEnabled bool
 	var tlsPort int
+	var groupProtocolMode string
 	err := tx.QueryRow(ctx, `
-		SELECT g.enabled, g.ingress_tls_port
+		SELECT g.enabled, g.ingress_tls_port, g.ingress_protocol_mode
 		FROM node_groups g
 		JOIN user_node_groups ug ON ug.group_id=g.id AND ug.user_id=$1
 		WHERE g.id=$2
-	`, in.UserID, in.IngressGroupID).Scan(&groupEnabled, &tlsPort)
+	`, in.UserID, in.IngressGroupID).Scan(&groupEnabled, &tlsPort, &groupProtocolMode)
 	if err != nil || !groupEnabled {
 		return errors.New("入口节点组不存在或用户无权使用")
 	}
 
 	var memberCount, portMin, portMax int
-	var anyDenyUDP, anyTLSOnly, allDirect bool
+	var anyDenyTCP, anyDenyUDP, anyTLSOnly, allDirect bool
 	err = tx.QueryRow(ctx, `
 		SELECT count(*),
 		 COALESCE(MAX(n.port_min),1024),
 		 COALESCE(MIN(n.port_max),65535),
+		 COALESCE(BOOL_OR(n.deny_tcp_ingress),false),
 		 COALESCE(BOOL_OR(n.deny_udp_ingress_creation),false),
 		 COALESCE(BOOL_OR(n.tls_inbound_only),false),
 		 COALESCE(BOOL_AND(n.allow_direct),false)
@@ -686,15 +702,18 @@ func validateAndPrepareIngressGroupRule(ctx context.Context, tx pgx.Tx, in *Rule
 		JOIN user_nodes un ON un.node_id=m.node_id AND un.user_id=$1
 		JOIN nodes n ON n.id=m.node_id AND n.enabled AND n.ingress_enabled
 		WHERE m.group_id=$2 AND m.role<>'disabled'
-	`, in.UserID, in.IngressGroupID).Scan(&memberCount, &portMin, &portMax, &anyDenyUDP, &anyTLSOnly, &allDirect)
+	`, in.UserID, in.IngressGroupID).Scan(&memberCount, &portMin, &portMax, &anyDenyTCP, &anyDenyUDP, &anyTLSOnly, &allDirect)
 	if err != nil {
 		return err
 	}
 	if memberCount == 0 {
 		return errors.New("入口节点组内没有可用的在线/授权入口节点")
 	}
-	if anyDenyUDP && in.Protocol == "udp" && !(id != 0 && oldIngressGroupID == in.IngressGroupID && oldProtocol == "udp") {
-		return errors.New("入口组内存在禁止新增 UDP 入站的节点")
+	if (groupProtocolMode == "tcp_only" || anyDenyUDP) && in.Protocol == "udp" && !(id != 0 && oldIngressGroupID == in.IngressGroupID && oldProtocol == "udp") {
+		return errors.New("此入口组当前为「仅转发 TCP」模式，禁止新增 UDP 入站规则")
+	}
+	if (groupProtocolMode == "udp_only" || anyDenyTCP) && in.Protocol == "tcp" && !(id != 0 && oldIngressGroupID == in.IngressGroupID && oldProtocol == "tcp") {
+		return errors.New("此入口组当前为「仅转发 UDP」模式，禁止新增 TCP 入站规则")
 	}
 
 	if in.EgressGroupID != 0 {

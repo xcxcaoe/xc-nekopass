@@ -258,4 +258,112 @@ func TestUDPIngressToggleHotReloadsStreamConfig(t *testing.T) {
 	v.DenyUDPIngressCreation = &deny
 	securityStatus(t, f.request(f.admin, fmt.Sprintf("admin/nodes/%d", nodeID), "PUT", v), 200)
 	checkStates(true, true)
+
+	// Switch to udp_only via ingress_protocol_mode: TCP immediately turns off while UDP stays active.
+	udpOnly := "udp_only"
+	v.IngressProtocolMode = &udpOnly
+	securityStatus(t, f.request(f.admin, fmt.Sprintf("admin/nodes/%d", nodeID), "PUT", v), 200)
+	checkStates(true, false)
+
+	// New TCP admission is rejected while node is in udp_only mode.
+	wReject := f.request(f.user, "rules", "POST", RuleInput{NodeID: nodeID, Protocol: "tcp", ListenPort: 24532, Targets: []string{"127.0.0.1:443"}, Enabled: true})
+	securityStatus(t, wReject, 400)
+	if !strings.Contains(wReject.Body.String(), "禁止创建新的 TCP 入站规则") {
+		t.Fatalf("expected TCP admission rejection in udp_only mode, got: %s", wReject.Body.String())
+	}
+
+	// Switch back to both: both UDP and TCP rules turn back on immediately.
+	both := "both"
+	v.IngressProtocolMode = &both
+	securityStatus(t, f.request(f.admin, fmt.Sprintf("admin/nodes/%d", nodeID), "PUT", v), 200)
+	checkStates(true, true)
+}
+
+func TestIngressGroupProtocolModeSyncAndInheritance(t *testing.T) {
+	f := newSecurityFixture(t)
+	ctx := context.Background()
+	var nodeID int64
+	key := Secret()
+	if err := f.p.QueryRow(ctx, "INSERT INTO nodes(name,token_hash,token,protocol_version) VALUES($1,$2,$3,$4) RETURNING id", "grp-mode-"+Secret()[:6], Hash(key), key, pb.QUICInboundVersion).Scan(&nodeID); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		f.p.Exec(ctx, "DELETE FROM rules WHERE user_id=$1", f.user)
+		f.p.Exec(ctx, "DELETE FROM nodes WHERE id=$1", nodeID)
+	}()
+
+	// Create an ingress group in udp_only mode with the node attached.
+	createGroup := f.request(f.admin, "admin/node-groups", "POST", map[string]any{
+		"name":                    "UDP-ONLY-" + Secret()[:6],
+		"group_kind":              "ingress",
+		"public_address":          "udp-only.example.test",
+		"ingress_tls_port":        24540,
+		"ingress_quic_hop_ports":  "24541-24545",
+		"ingress_protocol_mode":   "udp_only",
+		"enabled":                 true,
+		"grant_all_plans":         true,
+		"node_ids":                []int64{nodeID},
+		"strategy":                "least_connections",
+		"health_interval_seconds": 5,
+		"health_failures":         3,
+		"health_successes":        2,
+	})
+	securityStatus(t, createGroup, 200)
+	var grp struct{ ID int64 }
+	_ = json.Unmarshal(createGroup.Body.Bytes(), &grp)
+	defer f.p.Exec(ctx, "DELETE FROM node_groups WHERE id=$1", grp.ID)
+
+	// Member node must have automatically inherited udp_only flags.
+	var denyTCP, denyUDP bool
+	if err := f.p.QueryRow(ctx, "SELECT deny_tcp_ingress,deny_udp_ingress_creation FROM nodes WHERE id=$1", nodeID).Scan(&denyTCP, &denyUDP); err != nil {
+		t.Fatal(err)
+	}
+	if !denyTCP || denyUDP {
+		t.Fatalf("expected member node to inherit udp_only (denyTCP=true, denyUDP=false), got denyTCP=%v denyUDP=%v", denyTCP, denyUDP)
+	}
+
+	// Group rejects new TCP rule while allowing UDP rule.
+	wTCP := f.request(f.user, "rules", "POST", RuleInput{
+		IngressGroupID: grp.ID,
+		Protocol:       "tcp",
+		SNINames:       []string{"a.example.test"},
+		Targets:        []string{"127.0.0.1:443"},
+		Enabled:        true,
+	})
+	securityStatus(t, wTCP, 400)
+	if !strings.Contains(wTCP.Body.String(), "仅转发 UDP") {
+		t.Fatalf("expected udp_only group to reject TCP rule, got: %s", wTCP.Body.String())
+	}
+
+	wUDP := f.request(f.user, "rules", "POST", RuleInput{
+		IngressGroupID: grp.ID,
+		Protocol:       "udp",
+		SNINames:       []string{"updates.cdn-apple.com"},
+		Targets:        []string{"127.0.0.1:20501"},
+		Enabled:        true,
+	})
+	securityStatus(t, wUDP, 200)
+
+	// Switching the group to tcp_only syncs member node immediately and flips stream rule status.
+	updateGroup := f.request(f.admin, fmt.Sprintf("admin/node-groups/%d", grp.ID), "PUT", map[string]any{
+		"name":                    "TCP-ONLY-" + Secret()[:6],
+		"group_kind":              "ingress",
+		"public_address":          "udp-only.example.test",
+		"ingress_tls_port":        24540,
+		"ingress_quic_hop_ports":  "",
+		"ingress_protocol_mode":   "tcp_only",
+		"enabled":                 true,
+		"node_ids":                []int64{nodeID},
+		"strategy":                "least_connections",
+		"health_interval_seconds": 5,
+		"health_failures":         3,
+		"health_successes":        2,
+	})
+	securityStatus(t, updateGroup, 200)
+	if err := f.p.QueryRow(ctx, "SELECT deny_tcp_ingress,deny_udp_ingress_creation FROM nodes WHERE id=$1", nodeID).Scan(&denyTCP, &denyUDP); err != nil {
+		t.Fatal(err)
+	}
+	if denyTCP || !denyUDP {
+		t.Fatalf("expected member node to sync tcp_only (denyTCP=false, denyUDP=true), got denyTCP=%v denyUDP=%v", denyTCP, denyUDP)
+	}
 }

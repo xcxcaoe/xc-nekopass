@@ -1,11 +1,27 @@
 <script setup lang="ts">
 import {computed,toRefs,watch} from 'vue'
+import type {IngressProtocolMode} from './api'
 import type {NodeProtocolsInput} from './node-protocol'
-const props=defineProps<{form:NodeProtocolsInput;nodes:{id:number;name:string;ingress_enabled:boolean}[];nodeID:number}>()
-const {form:nodeForm,nodes,nodeID}=toRefs(props)
+const props=defineProps<{form:NodeProtocolsInput;nodes:{id:number;name:string;ingress_enabled:boolean}[];nodeID:number;managedIngressGroup?:{id:number;name:string;ingress_protocol_mode?:IngressProtocolMode}|null}>()
+const {form:nodeForm,nodes,nodeID,managedIngressGroup}=toRefs(props)
 defineEmits<{'edit-transport':[];'edit-security':[]}>()
 const transportName=computed(()=>({raw_tcp:'raw(tcp)',h2:'h2',h3:'HTTP/3',raw_udp:'raw(udp)'}[nodeForm.value.tunnel_transport]||nodeForm.value.tunnel_transport))
-const udpIngressEnabled=computed({get:()=>!nodeForm.value.deny_udp_ingress_creation,set:(allowed:boolean)=>{nodeForm.value.deny_udp_ingress_creation=!allowed}})
+const protocolModeLabels:Record<IngressProtocolMode,string>={both:'TCP + UDP 全部转发',tcp_only:'仅转发 TCP',udp_only:'仅转发 UDP'}
+const ingressProtocolMode=computed<IngressProtocolMode>({
+ get:()=>{
+  if(managedIngressGroup.value?.ingress_protocol_mode)return managedIngressGroup.value.ingress_protocol_mode
+  if(nodeForm.value.ingress_protocol_mode==='tcp_only'||nodeForm.value.ingress_protocol_mode==='udp_only'||nodeForm.value.ingress_protocol_mode==='both')return nodeForm.value.ingress_protocol_mode
+  if(nodeForm.value.deny_tcp_ingress)return 'udp_only'
+  if(nodeForm.value.deny_udp_ingress_creation)return 'tcp_only'
+  return 'both'
+ },
+ set:(mode:IngressProtocolMode)=>{
+  nodeForm.value.ingress_protocol_mode=mode
+  nodeForm.value.deny_tcp_ingress=mode==='udp_only'
+  nodeForm.value.deny_udp_ingress_creation=mode==='tcp_only'
+ }
+})
+const ingressModeHint=computed(()=>ingressProtocolMode.value==='tcp_only'?'仅转发 TCP（普通 TCP 与共享 TLS/SNI）：保存后 3 秒内热关闭本机全部 UDP 与 QUIC 跳跃监听端口，禁止新增/迁入 UDP 规则，对外不暴露任何 UDP 端口。':ingressProtocolMode.value==='udp_only'?'仅转发 UDP（普通 UDP 与共享 QUIC/SNI）：保存后 3 秒内热关闭本机全部 TCP 与共享 TLS TCP 监听端口，禁止新增/迁入 TCP 规则，适合纯 Hysteria2 / TUIC 抗扫描入口机。':'TCP + UDP 全部转发（默认，兼容全部旧节点）：同时允许 TCP/TLS 与 UDP/QUIC 入站转发，未启用对应协议规则时不会自动暴露多余端口。')
 watch(()=>nodeForm.value.tunnel_transport,transport=>{if(transport==='h3'){nodeForm.value.tunnel_security='tls';nodeForm.value.tls.fingerprint='off'};if(transport==='raw_udp')nodeForm.value.tls.fingerprint='off'},{immediate:true})
 </script>
 <template>
@@ -23,9 +39,14 @@ watch(()=>nodeForm.value.tunnel_transport,transport=>{if(transport==='h3'){nodeF
    <el-switch v-model="nodeForm.client_tcp_brutal_enabled" data-testid="client-tcp-brutal-enabled"/>
    <span class="field-tip switch-hint">仅在你入口安装了tcp brutal的时候再打开，并且请确保上方带宽设置正确</span>
   </el-form-item>
-  <el-form-item label="UDP 入站转发">
-   <el-checkbox v-model="udpIngressEnabled" data-testid="deny-udp-ingress-creation">允许此节点进行 UDP 入站转发（含普通 UDP 与共享 QUIC/UDP SNI）</el-checkbox>
-   <span class="field-tip">取消勾选保存后 3 秒内热更新立即停止本节点全部 UDP 转发、关闭 UDP 端口并禁止新增 UDP 规则；重新勾选保存后 3 秒内热更新自动恢复生效（不影响本机作为 UDP 出口）。</span>
+  <el-form-item label="入站转发协议模式">
+   <el-alert v-if="managedIngressGroup" type="info" show-icon :closable="false" style="margin-bottom:8px;width:100%" :title="`本节点已归属入口负载组「${managedIngressGroup.name}」，协议模式由该组统一管控（当前：${protocolModeLabels[managedIngressGroup.ingress_protocol_mode || 'both']}），请前往「节点组 → 编辑」统一修改，避免组内机器配置分裂。`"/>
+   <el-radio-group v-model="ingressProtocolMode" :disabled="!!managedIngressGroup" data-testid="ingress-protocol-mode">
+    <el-radio-button value="both" data-testid="ingress-mode-both">TCP + UDP 全部转发</el-radio-button>
+    <el-radio-button value="tcp_only" data-testid="ingress-mode-tcp-only">仅转发 TCP</el-radio-button>
+    <el-radio-button value="udp_only" data-testid="ingress-mode-udp-only">仅转发 UDP</el-radio-button>
+   </el-radio-group>
+   <span class="field-tip">{{ingressModeHint}}（仅限制入站协议，不影响本机作为出口节点；切换回「全部转发」后原有规则 3 秒内自动热恢复。）</span>
   </el-form-item>
   <el-form-item v-if="nodeForm.ingress_enabled" label="允许用户选择直转">
    <el-switch v-model="nodeForm.allow_direct"/>

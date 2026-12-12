@@ -75,7 +75,7 @@ const rules=[1,2,3,4].map(id=>({id,user_id:2,node_id:10,node_name:'入口一',eg
    assert.deepEqual(calls.at(-1).body,{ids:[1,2],action:'disable'});
    await select([0,2]);dlg=await open();
    await dlg.getByTestId('batch-rule-ingress').click();
-   assert.equal(await page.getByRole('option',{name:'入口二（禁止新增 UDP 入站）',exact:true}).getAttribute('aria-disabled'),'true');
+   assert.equal(await page.getByRole('option',{name:'入口二（仅转发 TCP，禁止 UDP）',exact:true}).getAttribute('aria-disabled'),'true');
    assert.notEqual(await page.getByRole('option',{name:'入口一',exact:true}).getAttribute('aria-disabled'),'true');
    await page.getByRole('option',{name:'入口一',exact:true}).click();
    await dlg.getByTestId('batch-rule-ingress').hover();await dlg.getByTestId('batch-rule-ingress').locator('.el-select__clear').click();

@@ -22,6 +22,7 @@ type nodeGroupInput struct {
 	PublicAddress         string            `json:"public_address"`
 	IngressTLSPort        int               `json:"ingress_tls_port"`
 	IngressQUICHopPorts   string            `json:"ingress_quic_hop_ports"`
+	IngressProtocolMode   string            `json:"ingress_protocol_mode,omitempty"`
 	GroupKind             string            `json:"group_kind"`
 	DefaultRuleID         int64             `json:"default_rule_id"`
 	GrantAllPlans         bool              `json:"grant_all_plans"`
@@ -59,6 +60,10 @@ func (v *nodeGroupInput) normalize() error {
 	v.GroupKind = strings.ToLower(strings.TrimSpace(v.GroupKind))
 	if v.GroupKind != "" && v.GroupKind != "ingress" && v.GroupKind != "egress" && v.GroupKind != "hybrid" {
 		return errors.New("节点组用途无效")
+	}
+	v.IngressProtocolMode = strings.ToLower(strings.TrimSpace(v.IngressProtocolMode))
+	if v.IngressProtocolMode != "" && v.IngressProtocolMode != "both" && v.IngressProtocolMode != "tcp_only" && v.IngressProtocolMode != "udp_only" {
+		return errors.New("入站转发协议模式无效")
 	}
 	if v.DefaultRuleID < 0 {
 		return errors.New("默认兜底规则无效")

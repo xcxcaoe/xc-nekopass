@@ -21,8 +21,17 @@ const hasSharedTLS=computed(()=>props.rules.some(r=>!!r.tls_inbound_id||(!!r.ing
 const hasUDP=computed(()=>props.rules.some(r=>r.protocol==='udp'))
 const ingressNodes=computed(()=>props.nodes.filter(n=>n.ingress_enabled))
 const ingressGroupOptions=computed(()=>props.ingressGroups||[])
-function udpIngressAllowed(node:RuleNode){return !node.deny_udp_ingress_creation||props.rules.every(r=>r.protocol!=='udp'||r.node_id===node.id)}
-function groupIngressAllowed(g:RuleIngressGroup){return !hasSharedTLS.value||g.ingress_tls_port>0}
+function udpIngressAllowed(node:RuleNode){return (!node.deny_udp_ingress_creation&&node.ingress_protocol_mode!=='tcp_only')||props.rules.every(r=>r.protocol!=='udp'||r.node_id===node.id)}
+function tcpIngressAllowed(node:RuleNode){return (!node.deny_tcp_ingress&&node.ingress_protocol_mode!=='udp_only')||props.rules.every(r=>r.protocol!=='tcp'||r.node_id===node.id)}
+function nodeIngressAllowed(node:RuleNode){return udpIngressAllowed(node)&&tcpIngressAllowed(node)}
+function groupIngressAllowed(g:RuleIngressGroup){
+ if(hasSharedTLS.value&&g.ingress_tls_port<=0)return false
+ const denyUDP=g.deny_udp_ingress_creation||g.ingress_protocol_mode==='tcp_only'
+ const denyTCP=g.deny_tcp_ingress||g.ingress_protocol_mode==='udp_only'
+ if(denyUDP&&props.rules.some(r=>r.protocol==='udp'&&r.ingress_group_id!==g.id))return false
+ if(denyTCP&&props.rules.some(r=>r.protocol==='tcp'&&r.ingress_group_id!==g.id))return false
+ return true
+}
 const selectedIngress=computed({
  get:()=>form.ingress_group_id?`group:${form.ingress_group_id}`:form.node_id?`node:${form.node_id}`:undefined,
  set:(v:string|undefined)=>{
@@ -53,8 +62,9 @@ const selectedEgress=computed({get:()=>form.egress_node_id==null&&form.egress_gr
 watch(exitChoices,()=>{if(selectedEgress.value&&!exitChoices.value.some(o=>o.value===selectedEgress.value))selectedEgress.value=undefined})
 function submit(){
  if(props.busy)return
- if(form.node_id&&ingressNodes.value.some(n=>n.id===form.node_id&&!udpIngressAllowed(n))){ElMessage.warning('所选入口禁止创建新的 UDP 入站规则');return}
- if(form.ingress_group_id&&ingressGroupOptions.value.some(g=>g.id===form.ingress_group_id&&!groupIngressAllowed(g))){ElMessage.warning('所选入口负载组未配置共享 TLS 端口，无法接收共享 TLS 规则');return}
+ if(form.node_id&&ingressNodes.value.some(n=>n.id===form.node_id&&!udpIngressAllowed(n))){ElMessage.warning('所选入口为「仅转发 TCP」模式，禁止新增 UDP 入站规则');return}
+ if(form.node_id&&ingressNodes.value.some(n=>n.id===form.node_id&&!tcpIngressAllowed(n))){ElMessage.warning('所选入口为「仅转发 UDP」模式，禁止新增 TCP 入站规则');return}
+ if(form.ingress_group_id&&ingressGroupOptions.value.some(g=>g.id===form.ingress_group_id&&!groupIngressAllowed(g))){ElMessage.warning('所选入口负载组未配置共享端口或协议模式不兼容当前规则');return}
  const patch:RuleBatchPatch={}
  for(const key of ['node_id','ingress_group_id','egress_node_id','egress_group_id','balance','proxy_accept_enabled','proxy_send_enabled'] as const){
   const value=form[key]
@@ -72,10 +82,10 @@ function submit(){
    <el-form-item label="入口（留空不更新）">
     <el-select v-model="selectedIngress" clearable placeholder="保持原入口" data-testid="batch-rule-ingress">
      <el-option-group v-if="ingressGroupOptions.length" label="入口负载组（多入口共享规则）">
-      <el-option v-for="g in ingressGroupOptions" :key="'g-'+g.id" :label="`${g.name}（${g.online_count}/${g.member_count} 在线${g.ingress_tls_port ? ' · TLS '+g.ingress_tls_port : ' · 未配 TLS 端口'}）`" :value="`group:${g.id}`" :disabled="!groupIngressAllowed(g)"/>
+      <el-option v-for="g in ingressGroupOptions" :key="'g-'+g.id" :label="`${g.name}（${g.online_count}/${g.member_count} 在线${g.ingress_protocol_mode==='udp_only'?' · 仅 UDP':g.ingress_protocol_mode==='tcp_only'?' · 仅 TCP':''}${g.ingress_tls_port ? ' · 端口 '+g.ingress_tls_port : ' · 未配共享端口'}）`" :value="`group:${g.id}`" :disabled="!groupIngressAllowed(g)"/>
      </el-option-group>
      <el-option-group label="单入口节点">
-      <el-option v-for="n in ingressNodes" :key="n.id" :label="n.name+(!udpIngressAllowed(n)?'（禁止新增 UDP 入站）':'')" :value="`node:${n.id}`" :disabled="!udpIngressAllowed(n)"/>
+      <el-option v-for="n in ingressNodes" :key="n.id" :label="n.name+(!udpIngressAllowed(n)?'（仅转发 TCP，禁止 UDP）':!tcpIngressAllowed(n)?'（仅转发 UDP，禁止 TCP）':'')" :value="`node:${n.id}`" :disabled="!nodeIngressAllowed(n)"/>
      </el-option-group>
     </el-select>
     <span class="field-tip">{{hasSharedTLS?'共享 TLS 规则切换至入口负载组后会自动同步到组内全部入口机；切换至单节点时会自动匹配同端口共享 TLS 入站。':'更换入口会重新分配监听端口；选择原入口时保留端口。'}}</span>

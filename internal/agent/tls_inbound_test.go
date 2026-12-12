@@ -335,3 +335,47 @@ func TestACMEHTTPMultiplePortsAreScoped(t *testing.T) {
 	// HEAD support uses the same domain/token checks as GET.
 	_ = http.MethodHead
 }
+
+func TestTLSInboundOnDemandClosesListenerWhenAllTCPRulesDisabled(t *testing.T) {
+	target, root := inboundEcho(t, true)
+	engine, config, address, clientConfig := inboundFixture(t, root, target)
+
+	conn, err := tls.Dial("tcp", address, clientConfig)
+	if err != nil {
+		t.Fatal("expected active shared TLS listener before disabling TCP", err)
+	}
+	inboundExchange(t, conn, "before-udp-only")
+	conn.Close()
+
+	// Simulates switching node to udp_only: control plane disables all TCP rules while keeping SharedTLSInbound for QUIC/UDP.
+	disabled := proto.Clone(config).(*pb.ControlMessage)
+	disabled.Revision++
+	disabled.Rules[0].Enabled = false
+	if err := engine.Apply(disabled); err != nil {
+		t.Fatal(err)
+	}
+	engine.mu.Lock()
+	_, stillListening := engine.tlsInbounds[1]
+	engine.mu.Unlock()
+	if stillListening {
+		t.Fatal("shared TCP TLS listener should close immediately when no enabled TCP rules exist")
+	}
+	if probe, err := net.DialTimeout("tcp", address, 300*time.Millisecond); err == nil {
+		probe.Close()
+		t.Fatal("TCP port remained open after all TCP rules were disabled")
+	}
+
+	// Re-enabling TCP restores the shared TLS listener on the same port.
+	restored := proto.Clone(config).(*pb.ControlMessage)
+	restored.Revision = disabled.Revision + 1
+	restored.Rules[0].Enabled = true
+	if err := engine.Apply(restored); err != nil {
+		t.Fatal(err)
+	}
+	conn2, err := tls.Dial("tcp", address, clientConfig)
+	if err != nil {
+		t.Fatal("expected shared TLS listener to reopen after TCP restored", err)
+	}
+	inboundExchange(t, conn2, "after-restore")
+	conn2.Close()
+}
