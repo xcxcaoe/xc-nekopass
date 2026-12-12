@@ -98,9 +98,61 @@ function selectIngress(value:string|number){
 }
 const ownRules = computed(() => props.rules.filter(r => r.user_id === actorID.value))
 const ownGroups = computed(() => groups.value.filter(g => g.user_id === actorID.value))
-const sortKey = ref(''), sortOrder = ref(''), statusFilter = ref<string[]>([])
+const sortKey = ref(''), sortOrder = ref(''), statusFilter = ref<string[]>([]), ingressFilter = ref('')
+function ruleMatchesIngressFilter(r: Rule, filter: string): boolean {
+  if (!filter) return true
+  if (filter.startsWith('group:')) {
+    const gid = Number(filter.slice(6)) || 0
+    return r.ingress_group_id === gid
+  }
+  if (filter.startsWith('node:')) {
+    const nid = Number(filter.slice(5)) || 0
+    if (r.node_id === nid) return true
+    if (r.ingress_group_id) {
+      const grp = ingressGroups.value.find(g => g.id === r.ingress_group_id)
+      if (grp?.node_ids?.includes(nid)) return true
+    }
+    return false
+  }
+  return true
+}
+const ingressGroupFilterOptions = computed(() => {
+  const map = new Map<number, { id: number; name: string; address: string; count: number }>()
+  for (const g of ingressGroups.value) {
+    map.set(g.id, { id: g.id, name: g.name, address: g.public_address || '', count: 0 })
+  }
+  for (const r of ownRules.value) {
+    if (r.ingress_group_id) {
+      const item = map.get(r.ingress_group_id) || { id: r.ingress_group_id, name: r.ingress_group_name || r.node_name || `#${r.ingress_group_id}`, address: r.public_address || '', count: 0 }
+      item.count++
+      map.set(r.ingress_group_id, item)
+    }
+  }
+  return Array.from(map.values())
+})
+const ingressNodeFilterOptions = computed(() => {
+  const map = new Map<number, { id: number; name: string; address: string; count: number }>()
+  for (const n of eligibleNodes.value) {
+    map.set(n.id, { id: n.id, name: n.name, address: n.public_address || '', count: 0 })
+  }
+  for (const r of ownRules.value) {
+    if (r.node_id && !map.has(r.node_id)) {
+      map.set(r.node_id, { id: r.node_id, name: r.node_name || `#${r.node_id}`, address: r.public_address || '', count: 0 })
+    }
+  }
+  for (const item of map.values()) {
+    item.count = ownRules.value.filter(r => ruleMatchesIngressFilter(r, `node:${item.id}`)).length
+  }
+  return Array.from(map.values())
+})
 const filtered = computed(() => {
-  const rows = ownRules.value.filter(r => (group.value === -1 || (r.group_id || 0) === group.value) && (!statusFilter.value.length || statusFilter.value.includes(r.status)) && (!query.value || `${r.name} ${r.node_name} ${r.listen_port} ${r.targets.join(' ')} ${r.username}`.toLowerCase().includes(query.value.toLowerCase())))
+  const q = query.value.trim().toLowerCase()
+  const rows = ownRules.value.filter(r =>
+    (group.value === -1 || (r.group_id || 0) === group.value) &&
+    ruleMatchesIngressFilter(r, ingressFilter.value) &&
+    (!statusFilter.value.length || statusFilter.value.includes(r.status)) &&
+    (!q || `${r.name} ${r.node_name} ${r.ingress_group_name || ''} ${r.public_address || ''} ${(r.sni_names || []).join(' ')} ${r.listen_port} ${r.targets.join(' ')} ${r.egress_node_name || ''} ${r.egress_group_name || ''} ${r.username}`.toLowerCase().includes(q))
+  )
   if (sortOrder.value && ['name', 'node_name', 'traffic_bytes'].includes(sortKey.value)) { const key = sortKey.value as 'name' | 'node_name' | 'traffic_bytes'; rows.sort((a, b) => (key === 'traffic_bytes' ? Number(a[key]) - Number(b[key]) : String(a[key]).localeCompare(String(b[key]))) * (sortOrder.value === 'ascending' ? 1 : -1)) }
   return rows
 })
@@ -114,10 +166,10 @@ const totalQuota = computed(() => scopedUsers.value.reduce((n, u) => n + Number(
 const maxRules = computed(() => scopedUsers.value.reduce((n, u) => n + u.max_rules, 0))
 const nodeAddress = (r: Rule) => address(r.public_address || r.node_name, r.listen_port)
 const statusText: Record<string, string> = { bandwidth_required:'需配置节点带宽', tls_required:'需选择 TLS 入站',inbound_disabled:'TLS 入口停用',udp_disabled:'节点仅转发 TCP',tcp_disabled:'节点仅转发 UDP',proxy_untrusted: '未配置信任来源', upgrade_required: '节点需升级', no_plan: '未分配套餐', plan_disabled: '套餐停用', unauthorized: '无入口权限', active: '正常', disabled: '已暂停', user_disabled: '用户停用', expired: '已到期', quota_exhausted: '流量耗尽', offline: '节点离线', failed: '同步失败', pending: '待同步' }
-watch([owner, group, query, rowsPerPage, statusFilter, sortKey, sortOrder], () => { page.value = 1; selected.value = []; ruleTable.value?.clearSelection() })
+watch([owner, group, ingressFilter, query, rowsPerPage, statusFilter, sortKey, sortOrder], () => { page.value = 1; selected.value = []; ruleTable.value?.clearSelection() })
 watch(() => props.rules, () => { const live = new Map(props.rules.map(r => [r.id, r])); selected.value = selected.value.flatMap(r => live.has(r.id) ? [live.get(r.id)!] : []) })
 watch(()=>form.protocol,()=>{if(form.protocol!=='tcp'){form.proxy_accept='off';form.proxy_send='off';form.origin_tls=originDefaults()};if(form.protocol!=='udp'&&props.nodes.find(n=>n.id===form.egress_node_id)?.tunnel_protocol?.endsWith('_udp'))form.egress_node_id=0})
-watch(owner, () => { group.value = -1 })
+watch(owner, () => { group.value = -1; ingressFilter.value = '' })
 async function action(f: () => Promise<void>) { busy.value = true; try { await f(); return true } catch (e) { ElMessage.error((e as Error).message); return false } finally { busy.value = false } }
 async function loadGroups() { const [ruleGroups,exits,ingresses]=await Promise.all([api<Group[]>('rule-groups'),api<RuleEgressGroup[]>('rule-egress-groups'),api<RuleIngressGroup[]>('rule-ingress-groups')]);groups.value=ruleGroups||[];egressGroups.value=exits||[];ingressGroups.value=ingresses||[] }
 void Promise.all([loadGroups(),loadInbounds()]).catch(e => ElMessage.error(e.message))
@@ -161,7 +213,18 @@ async function showStats(r?: Rule) { await action(async () => { stats.value = aw
   <section class="rules-panel surface">
     <div class="rules-titlebar"><strong>{{ managedUser ? managedUser.username + ' 的转发规则' : '我的转发规则' }}</strong><el-button @click="searching = !searching"><Icon name="search" />搜索规则</el-button><el-button :loading="busy" @click="action(refresh)"><Icon name="refresh" />刷新</el-button><el-button @click="showStats()"><Icon name="stats" />统计数据</el-button></div>
     <div class="rules-content">
-      <el-input v-if="searching" v-model="query" class="rule-search" placeholder="搜索名称、入口、端口、目标或用户" clearable autofocus />
+      <div class="rule-filter-bar" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px">
+        <el-select v-model="ingressFilter" clearable filterable placeholder="按入口节点 / 入口组筛选规则（全部入口）" data-testid="rule-ingress-filter" style="width:310px;max-width:100%">
+          <el-option-group v-if="ingressGroupFilterOptions.length" label="入口负载组">
+            <el-option v-for="g in ingressGroupFilterOptions" :key="'fg-'+g.id" :label="`入口组: ${g.name}${g.address ? ' · ' + g.address : ''} (${g.count} 条)`" :value="`group:${g.id}`" />
+          </el-option-group>
+          <el-option-group v-if="ingressNodeFilterOptions.length" label="单入口节点（含所属入口组规则）">
+            <el-option v-for="n in ingressNodeFilterOptions" :key="'fn-'+n.id" :label="`节点: ${n.name}${n.address && n.address !== n.name ? ' · ' + n.address : ''} (${n.count} 条)`" :value="`node:${n.id}`" />
+          </el-option-group>
+        </el-select>
+        <el-input v-if="searching" v-model="query" class="rule-search" style="flex:1;min-width:220px;margin-bottom:0" placeholder="搜索规则名、入口、域名、SNI、端口、目标或用户" clearable autofocus />
+        <span v-if="ingressFilter || query" class="subtle small">已筛选 {{ filtered.length }} / {{ ownRules.length }} 条 <el-button link type="primary" @click="ingressFilter = ''; query = ''">清除筛选</el-button></span>
+      </div>
       <div class="rules-meta"><span class="meta-chip">流量: {{ bytes(totalUsed) }} / {{ policy?.plan_id ? quotaText(totalQuota) : '未分配套餐' }}</span><span class="meta-chip">到期: {{ !policy?.plan_id ? '未分配套餐' : policy.expires_at ? new Date(policy.expires_at).toLocaleString() : '永不到期' }}</span><span class="meta-chip">规则数: {{ ownRules.length }} / {{ policy?.plan_id ? limitText(maxRules) : '—' }}</span><el-button class="group-manage" @click="groupForm.user_id = actorID; groupDialog = true"><Icon name="folder" />管理分组</el-button><button class="group-tab" :class="{ active: group === -1 }" @click="group = -1">全部</button><button class="group-tab" :class="{ active: group === 0 }" @click="group = 0">未分组 ({{ ownRules.filter(r => !r.group_id).length }})</button><button v-for="g in ownGroups" :key="g.id" class="group-tab" :class="{ active: group === g.id }" @click="group = g.id">{{ g.name }} ({{ ownRules.filter(r => r.group_id === g.id).length }})</button></div>
       <div class="rule-toolbar"><el-button @click="edit()"><Icon name="add" />添加规则</el-button><el-button @click="showImport"><Icon name="upload" />批量导入</el-button><el-button @click="showExport"><Icon name="download" />批量导出</el-button><el-button :disabled="busy || !selected.length" @click="showBatchEdit"><Icon name="edit" />批量编辑</el-button><el-button :disabled="busy || !selected.length" @click="batch('disable')"><Icon name="pause" />暂停选中</el-button><el-button :disabled="busy || !selected.length" @click="batch('enable')"><Icon name="play" />恢复选中</el-button><el-button @click="batch('clear')"><Icon name="clear" />清空流量</el-button><el-button @click="batch('delete')"><Icon name="delete" />删除选中</el-button><span v-if="selected.length" class="selection-note">已选择 {{ selected.length }} 条</span></div>
       <el-table ref="ruleTable" :data="paged" row-key="id" @selection-change="selected = $event" @sort-change="sortChanged" @filter-change="filterChanged" empty-text="暂无转发规则，点击「添加规则」开始。" class="rules-table"><el-table-column type="selection" width="40" :reserve-selection="true" /><el-table-column prop="name" label="规则名" min-width="210" sortable="custom"><template #default="{ row }"><span>{{ row.name }} <small>(#{{ row.id }})</small></span><div v-if="me.is_admin && !owner" class="subtle small">{{ row.username }}</div></template></el-table-column><el-table-column prop="protocol" label="协议" width="104"><template #default="{ row }">{{ row.protocol==='udp'?((row.tls_inbound_id||(row.ingress_group_id&&(row.sni_names?.length||0)>0))?'UDP / QUIC':'UDP'):((row.tls_inbound_id||(row.ingress_group_id&&(row.sni_names?.length||0)>0))?'TCP / TLS':'TCP') }}</template></el-table-column><el-table-column prop="node_name" label="入口" min-width="210" sortable="custom"><template #default="{ row }"><div>{{ row.ingress_group_id ? '入口组: ' : '入口: ' }}{{ row.node_name }} <span class="entry-badge">{{ row.egress_group_id ? '节点组: '+row.egress_group_name : row.egress_node_id ? '出口: '+row.egress_node_name : '直转' }}</span></div><button class="address-link" @click="copyAddress(row)" :title="row.public_address ? '复制入口地址' : '节点尚未配置公网地址'">{{ nodeAddress(row) }}</button><div v-if="row.tls_inbound_id||(row.ingress_group_id&&(row.sni_names?.length||0)>0)" class="subtle small">SNI: {{ (row.sni_names||[]).join(', ') }}<span v-if="row.quic_hop_ports"> · 跳跃: {{ row.quic_hop_ports }}</span></div></template></el-table-column><el-table-column label="出口" min-width="190"><template #default="{ row }"><div v-for="target in row.targets" :key="target">{{ target }}</div></template></el-table-column><el-table-column prop="traffic_bytes" label="已用流量" width="130" sortable="custom"><template #default="{ row }">{{ bytes(row.traffic_bytes) }}</template></el-table-column><el-table-column prop="status" column-key="status" :filtered-value="statusFilter" label="状态" width="115" :filters="Object.entries(statusText).map(([value, text]) => ({ value, text }))" :filter-method="() => true"><template #default="{ row }"><span :class="['rule-status', row.status]">{{ statusText[row.status] || row.status }}</span></template></el-table-column><el-table-column label="操作" width="246"><template #default="{ row }"><div class="row-actions"><el-button :aria-label="row.enabled ? '暂停规则' : '恢复规则'" :title="row.enabled ? '暂停' : '恢复'" @click="batch(row.enabled ? 'disable' : 'enable', [row.id])"><Icon :name="row.enabled ? 'pause' : 'play'" /></el-button><el-button title="规则详情" aria-label="规则详情" @click="details = row"><Icon name="help" /></el-button><el-button title="复制规则" aria-label="复制规则" @click="edit(row, true)"><Icon name="copy" /></el-button><el-button title="编辑规则" aria-label="编辑规则" @click="edit(row)"><Icon name="edit" /></el-button><el-button title="重命名" aria-label="重命名" @click="rename(row)"><Icon name="rename" /></el-button><el-button title="删除规则" aria-label="删除规则" @click="batch('delete', [row.id])"><Icon name="delete" /></el-button></div></template></el-table-column></el-table>

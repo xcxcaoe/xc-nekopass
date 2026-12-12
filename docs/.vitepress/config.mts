@@ -33,6 +33,7 @@ export default defineConfig({
           { text: '入口负载组与多入口 DNS', link: '/guide/ingress-groups' },
           { text: '入站转发协议模式（仅 TCP / 仅 UDP）', link: '/guide/protocol-modes' },
           { text: 'QUIC SNI 共享入站与端口跳跃', link: '/security/quic-hopping' },
+          { text: '一键自适应网络调优（TCP / UDP）', link: '/guide/network-tuning' },
           { text: 'UDP 性能调优与批量运维', link: '/guide/udp-tuning' }
         ]
       },

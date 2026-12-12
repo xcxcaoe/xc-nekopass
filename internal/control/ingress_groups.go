@@ -340,7 +340,8 @@ func ensureNodeTLSInboundPort(ctx context.Context, tx pgx.Tx, nodeID int64, port
 		return err
 	}
 	if exists {
-		return nil
+		_, err := tx.Exec(ctx, "UPDATE node_tls_inbounds SET config = jsonb_set(config, '{enabled}', 'true'::jsonb) WHERE node_id=$1 AND port=$2 AND COALESCE(config->>'enabled','false')<>'true'", nodeID, port)
+		return err
 	}
 	cfg, _ := json.Marshal(map[string]any{
 		"name":                      strconv.Itoa(port),

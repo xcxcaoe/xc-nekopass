@@ -519,4 +519,24 @@ func TestIngressGroupDNSHealthProbeAndStandbyFailover(t *testing.T) {
 	if len(lastPayload.IPv4) != 1 || lastPayload.IPv4[0] != "203.0.113.11" {
 		t.Fatalf("expected recovery back to primary IP 203.0.113.11, got %v", lastPayload.IPv4)
 	}
+
+	// 4. ensureNodeTLSInboundPort re-enables a previously disabled shared inbound on the group's port.
+	if _, err := f.p.Exec(ctx, `INSERT INTO node_tls_inbounds(node_id,port,config) VALUES($1,8443,'{"name":"8443","port":8443,"enabled":false}'::jsonb)`, primaryID); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := f.p.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureNodeTLSInboundPort(ctx, tx, primaryID, 8443); err != nil {
+		tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var enabledStr string
+	if err := f.p.QueryRow(ctx, "SELECT config->>'enabled' FROM node_tls_inbounds WHERE node_id=$1 AND port=8443", primaryID).Scan(&enabledStr); err != nil || enabledStr != "true" {
+		t.Fatalf("expected disabled shared TLS inbound to be auto-enabled, got %q (%v)", enabledStr, err)
+	}
 }
