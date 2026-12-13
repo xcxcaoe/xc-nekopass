@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
+	"math"
 	"math/rand/v2"
 	"net"
 	"sync"
@@ -33,10 +35,33 @@ func peerKey(r *pb.Rule) string {
 type egressHealth struct {
 	rule                *pb.Rule
 	active              int64
+	bytes               atomic.Int64
+	lastSample          int64
+	recent              float64
+	decayAt             time.Time
 	failures, successes int
 	interval            time.Duration
 	next                time.Time
 	probing             bool
+}
+
+func (h *egressHealth) trafficScoreLocked(now time.Time) float64 {
+	total := h.bytes.Load()
+	delta := total - h.lastSample
+	if delta < 0 {
+		delta = 0
+	}
+	if h.decayAt.IsZero() {
+		h.decayAt = now
+	} else if elapsed := now.Sub(h.decayAt); elapsed > 0 {
+		h.recent *= math.Pow(0.5, elapsed.Seconds()/targetTrafficHalfLife.Seconds())
+		h.decayAt = now
+	}
+	if delta > 0 {
+		h.recent += float64(delta)
+		h.lastSample = total
+	}
+	return h.recent + float64(total)*0.15 + float64(h.active)*65536
 }
 type egressSchedule struct {
 	current             map[string]int64
@@ -144,6 +169,11 @@ func scheduleKey(r *pb.Rule) string {
 	return fmt.Sprintf("%d/%s", r.EgressGroupId, r.Protocol)
 }
 func (m *egressManager) choose(r *pb.Rule, excluded map[string]bool) (*pb.Rule, func(), error) {
+	v, release, _, err := m.chooseForClient(r, excluded, "")
+	return v, release, err
+}
+
+func (m *egressManager) chooseForClient(r *pb.Rule, excluded map[string]bool, clientIP string) (*pb.Rule, func(), *atomic.Int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	skey := scheduleKey(r)
@@ -187,13 +217,14 @@ func (m *egressManager) choose(r *pb.Rule, excluded map[string]bool) (*pb.Rule, 
 		cs = backup
 	}
 	if len(cs) == 0 {
-		return nil, nil, errors.New("no healthy egress nodes")
+		return nil, nil, nil, errors.New("no healthy egress nodes")
 	}
 	selected := 0
 	var total int64
 	for _, c := range cs {
 		total += c.weight
 	}
+	now := time.Now()
 	switch r.EgressStrategy {
 	case "round_robin":
 		for i, c := range cs {
@@ -210,6 +241,46 @@ func (m *egressManager) choose(r *pb.Rule, excluded map[string]bool) (*pb.Rule, 
 			if n < 0 {
 				selected = i
 				break
+			}
+		}
+	case "least_traffic":
+		n := rand.Int64N(total)
+		for i, c := range cs {
+			n -= c.weight
+			if n < 0 {
+				selected = i
+				break
+			}
+		}
+		bestNorm := cs[selected].h.trafficScoreLocked(now) / float64(cs[selected].weight)
+		for i, c := range cs {
+			norm := c.h.trafficScoreLocked(now) / float64(c.weight)
+			if norm < bestNorm {
+				bestNorm = norm
+				selected = i
+			}
+		}
+	case "ip_hash":
+		key := normalizeHashKey(clientIP)
+		if key != "" {
+			hv := fnv.New64a()
+			_, _ = hv.Write([]byte(key))
+			slot := int64(hv.Sum64() % uint64(total))
+			for i, c := range cs {
+				slot -= c.weight
+				if slot < 0 {
+					selected = i
+					break
+				}
+			}
+		} else {
+			n := rand.Int64N(total)
+			for i, c := range cs {
+				n -= c.weight
+				if n < 0 {
+					selected = i
+					break
+				}
 			}
 		}
 	default:
@@ -232,7 +303,7 @@ func (m *egressManager) choose(r *pb.Rule, excluded map[string]bool) (*pb.Rule, 
 	c := cs[selected]
 	c.h.active++
 	var once sync.Once
-	return c.rule, func() { once.Do(func() { m.mu.Lock(); c.h.active--; m.mu.Unlock() }) }, nil
+	return c.rule, func() { once.Do(func() { m.mu.Lock(); c.h.active--; m.mu.Unlock() }) }, &c.h.bytes, nil
 }
 func (m *egressManager) outcome(key string, err error) {
 	m.mu.Lock()
@@ -286,36 +357,34 @@ func (m *egressManager) outcomeLocked(key string, err error) {
 	}
 }
 func (m *egressManager) dial(ctx, lifetime context.Context, r *pb.Rule, target string, udp bool) (net.Conn, func(), error) {
+	c, release, _, err := m.dialForClient(ctx, lifetime, r, target, udp, "")
+	return c, release, err
+}
+
+func (m *egressManager) dialForClient(ctx, lifetime context.Context, r *pb.Rule, target string, udp bool, clientIP string) (net.Conn, func(), *atomic.Int64, error) {
 	excluded := map[string]bool{}
 	var last error
 	for len(excluded) < len(r.EgressPeers) {
-		v, release, err := m.choose(r, excluded)
+		v, release, egressBytes, err := m.chooseForClient(r, excluded, clientIP)
 		if err != nil {
 			if last != nil {
-				return nil, nil, last
+				return nil, nil, nil, last
 			}
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		key := peerKey(v)
 		excluded[key] = true
-		// The request includes the exit's business-target dial. Respect the
-		// configured overall budget instead of treating a slow target as an
-		// unavailable exit. Transport connect and health probes have their own
-		// deadlines; cancellation of the overall request never poisons health.
 		c, err := dialEgress(ctx, lifetime, v, target, udp, m.h2, m.queued)
 		var connectError *net.OpError
 		if ctx.Err() == nil && (err == nil || errors.As(err, &connectError) && connectError.Op == "dial") {
-			// Only an endpoint connection failure is evidence about every rule
-			// sharing this peer. Authorization/stream errors can be specific to
-			// one rule or local pool; authenticated probes handle other failures.
 			m.outcome(key, err)
 		}
 		if err == nil {
-			return &billedConn{Conn: c, rate: ruleRate(v)}, release, nil
+			return &billedConn{Conn: c, rate: ruleRate(v)}, release, egressBytes, nil
 		}
 		release()
 		if errors.Is(err, errTunnelTarget) {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		last = err
 		if ctx.Err() != nil {
@@ -325,7 +394,7 @@ func (m *egressManager) dial(ctx, lifetime context.Context, r *pb.Rule, target s
 	if last == nil {
 		last = errors.New("no egress candidates")
 	}
-	return nil, nil, last
+	return nil, nil, nil, last
 }
 func dialEgress(ctx, lifetime context.Context, r *pb.Rule, target string, udp bool, h2 *h2Transport, queued *atomic.Int64) (net.Conn, error) {
 	if udp {

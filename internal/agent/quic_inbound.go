@@ -670,9 +670,7 @@ func (e *Engine) runQUICSession(s *quicSession) {
 				return
 			}
 			count.Add(int64(written))
-			if targetTraffic != nil && written > 0 {
-				targetTraffic.Add(int64(written))
-			}
+			targetTraffic.Add(int64(written))
 			if s.activeFlag.Load() == 0 {
 				s.activeFlag.Store(1)
 			}
@@ -724,9 +722,7 @@ func (e *Engine) runQUICSession(s *quicSession) {
 				return
 			}
 			count.Add(int64(written))
-			if targetTraffic != nil && written > 0 {
-				targetTraffic.Add(int64(written))
-			}
+			targetTraffic.Add(int64(written))
 		}
 	}
 }

@@ -82,6 +82,7 @@ function selectIngress(value:string|number){
     form.tls_inbound_id = 0
     if (inboundMode.value === 'tls' && !selectedIngressGroup.value?.ingress_tls_port) inboundMode.value = 'plain'
     if (!editID.value) {
+      if (selectedIngressGroup.value?.default_rule_balance) form.balance = selectedIngressGroup.value.default_rule_balance
       if (form.protocol === 'tcp' && !groupProtocolAllowed(selectedIngressGroup.value, 'tcp') && groupProtocolAllowed(selectedIngressGroup.value, 'udp')) form.protocol = 'udp'
       else if (form.protocol === 'udp' && !groupProtocolAllowed(selectedIngressGroup.value, 'udp') && groupProtocolAllowed(selectedIngressGroup.value, 'tcp')) form.protocol = 'tcp'
     }
@@ -91,6 +92,8 @@ function selectIngress(value:string|number){
     form.node_id = id
     if (inboundMode.value === 'tls') form.tls_inbound_id = availableInbounds.value[0]?.id || 0
     if (!editID.value && id) {
+      const node = eligibleNodes.value.find(n => n.id === id)
+      if (node?.default_rule_balance) form.balance = node.default_rule_balance
       if (form.protocol === 'tcp' && !tcpIngressAllowed(id) && udpIngressAllowed(id)) form.protocol = 'udp'
       else if (form.protocol === 'udp' && !udpIngressAllowed(id) && tcpIngressAllowed(id)) form.protocol = 'tcp'
     }

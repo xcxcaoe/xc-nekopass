@@ -290,7 +290,7 @@ func (r *ruleRuntime) dialDatagram(ctx context.Context, queued *atomic.Int64) (n
 	return conn, release, err
 }
 
-func (r *ruleRuntime) dialDatagramForClient(ctx context.Context, queued *atomic.Int64, clientIP string) (net.Conn, func(), *atomic.Int64, error) {
+func (r *ruleRuntime) dialDatagramForClient(ctx context.Context, queued *atomic.Int64, clientIP string) (net.Conn, func(), trafficRecorder, error) {
 	tried := map[int]bool{}
 	for len(tried) < len(r.targets) {
 		i := r.selectTargetFor(tried, clientIP)
@@ -303,8 +303,9 @@ func (r *ruleRuntime) dialDatagramForClient(ctx context.Context, queued *atomic.
 		var conn net.Conn
 		var err error
 		var releaseExit func()
+		var egressBytes *atomic.Int64
 		if r.policy.EgressGroupId != 0 {
-			conn, releaseExit, err = r.egress.dial(dialCtx, ctx, r.group.Load(), targetAddr, true)
+			conn, releaseExit, egressBytes, err = r.egress.dialForClient(dialCtx, ctx, r.group.Load(), targetAddr, true, clientIP)
 		} else if r.policy.EgressNodeId == 0 {
 			conn, err = r.dialTarget(dialCtx, "udp", targetAddr)
 		} else {
@@ -321,12 +322,12 @@ func (r *ruleRuntime) dialDatagramForClient(ctx context.Context, queued *atomic.
 					releaseExit()
 				}
 				r.releaseTarget(i)
-			}, r.targetTrafficCounter(i), nil
+			}, trafficRecorder{target: r.targetTrafficCounter(i), egress: egressBytes}, nil
 		}
 		r.recordTargetFailure(i)
 		r.releaseTarget(i)
 	}
-	return nil, nil, nil, errors.New("UDP target unavailable")
+	return nil, nil, trafficRecorder{}, errors.New("UDP target unavailable")
 }
 
 func (e *Engine) runUDP(s *udpAssociation, a *Account, count *atomic.Int64) {
@@ -388,9 +389,7 @@ func (e *Engine) runUDP(s *udpAssociation, a *Account, count *atomic.Int64) {
 				return
 			}
 			count.Add(int64(written))
-			if targetTraffic != nil && written > 0 {
-				targetTraffic.Add(int64(written))
-			}
+			targetTraffic.Add(int64(written))
 			s.last.Store(time.Now().UnixNano())
 		}
 	}()
@@ -426,9 +425,7 @@ func (e *Engine) runUDP(s *udpAssociation, a *Account, count *atomic.Int64) {
 				return
 			}
 			count.Add(int64(written))
-			if targetTraffic != nil && written > 0 {
-				targetTraffic.Add(int64(written))
-			}
+			targetTraffic.Add(int64(written))
 		}
 	}
 }

@@ -21,7 +21,7 @@ import (
 
 func (s *Server) ruleIngressGroups(w http.ResponseWriter, r *http.Request) {
 	u := ruleActor(r)
-	rows, err := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.ingress_protocol_mode,
+	rows, err := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.ingress_protocol_mode,g.default_rule_balance,
  COALESCE(g.ingress_protocol_mode='udp_only' OR BOOL_OR(n.deny_tcp_ingress),false) AS deny_tcp_ingress,
  COALESCE(g.ingress_protocol_mode='tcp_only' OR BOOL_OR(n.deny_udp_ingress_creation),false) AS deny_udp_ingress_creation,
  COALESCE(BOOL_AND(n.allow_direct),false) AS allow_direct,
@@ -36,7 +36,7 @@ func (s *Server) ruleIngressGroups(w http.ResponseWriter, r *http.Request) {
  JOIN user_nodes un ON un.node_id=m.node_id AND un.user_id=$1
  JOIN nodes n ON n.id=m.node_id AND n.enabled AND n.ingress_enabled
  WHERE g.enabled
- GROUP BY g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.ingress_protocol_mode,g.sort_order
+ GROUP BY g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.ingress_protocol_mode,g.default_rule_balance,g.sort_order
  ORDER BY g.sort_order,g.id`, u.ID)
 	s.sendRows(w, rows, err)
 }

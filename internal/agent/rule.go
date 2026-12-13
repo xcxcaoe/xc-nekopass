@@ -274,7 +274,24 @@ func (r *ruleRuntime) dialRoute(ctx context.Context) (net.Conn, func(), string, 
 	c, release, addr, _, err := r.dialRouteForClient(ctx, "")
 	return c, release, addr, err
 }
-func (r *ruleRuntime) dialRouteForClient(ctx context.Context, clientIP string) (net.Conn, func(), string, *atomic.Int64, error) {
+type trafficRecorder struct {
+	target *atomic.Int64
+	egress *atomic.Int64
+}
+
+func (t trafficRecorder) Add(n int64) {
+	if n <= 0 {
+		return
+	}
+	if t.target != nil {
+		t.target.Add(n)
+	}
+	if t.egress != nil {
+		t.egress.Add(n)
+	}
+}
+
+func (r *ruleRuntime) dialRouteForClient(ctx context.Context, clientIP string) (net.Conn, func(), string, trafficRecorder, error) {
 	tried := map[int]bool{}
 	var last error
 	timeout := r.dialTimeout
@@ -293,8 +310,9 @@ func (r *ruleRuntime) dialRouteForClient(ctx context.Context, clientIP string) (
 		var c net.Conn
 		var e error
 		var releaseExit func()
+		var egressBytes *atomic.Int64
 		if r.policy.EgressGroupId != 0 {
-			c, releaseExit, e = r.egress.dial(dialCtx, ctx, r.group.Load(), r.targets[i], false)
+			c, releaseExit, egressBytes, e = r.egress.dialForClient(dialCtx, ctx, r.group.Load(), r.targets[i], false, clientIP)
 		} else if r.policy.EgressNodeId == 0 {
 			if r.dialTarget != nil {
 				c, e = r.dialTarget(dialCtx, "tcp", r.targets[i])
@@ -307,7 +325,7 @@ func (r *ruleRuntime) dialRouteForClient(ctx context.Context, clientIP string) (
 			} else if tunnel.H2(r.policy.TunnelProtocol) {
 				if r.h2 == nil {
 					r.releaseTarget(i)
-					return nil, nil, "", nil, errors.New("TLS transport unavailable")
+					return nil, nil, "", trafficRecorder{}, errors.New("TLS transport unavailable")
 				}
 				c, e = r.h2.Dial(dialCtx, ctx, r.policy, r.targets[i])
 			} else if r.policy.Mux.GetEnabled() && r.h2 != nil {
@@ -326,7 +344,7 @@ func (r *ruleRuntime) dialRouteForClient(ctx context.Context, clientIP string) (
 					releaseExit()
 				}
 				r.releaseTarget(i)
-			}, r.targets[i], r.targetTrafficCounter(i), nil
+			}, r.targets[i], trafficRecorder{target: r.targetTrafficCounter(i), egress: egressBytes}, nil
 		}
 		r.recordTargetFailure(i)
 		r.releaseTarget(i)
@@ -338,7 +356,7 @@ func (r *ruleRuntime) dialRouteForClient(ctx context.Context, clientIP string) (
 	if last == nil {
 		last = errors.New("no targets")
 	}
-	return nil, nil, "", nil, last
+	return nil, nil, "", trafficRecorder{}, last
 }
 
 func (r *ruleRuntime) configureNode(c *pb.NodeConfig) {

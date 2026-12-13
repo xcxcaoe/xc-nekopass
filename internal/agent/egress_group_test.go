@@ -52,6 +52,39 @@ func TestGroupWeightedSchedulingStandbyAndRecovery(t *testing.T) {
 	for _, release := range releases {
 		release()
 	}
+	r.EgressStrategy = "least_traffic"
+	v1, rel1, b1, err := m.chooseForClient(r, nil, "198.51.100.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1.Add(40 << 20)
+	rel1()
+	v2, rel2, _, err := m.chooseForClient(r, nil, "198.51.100.2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v2.EgressNodeId == v1.EgressNodeId {
+		t.Fatalf("expected least_traffic to shift away from heavily loaded egress %d", v1.EgressNodeId)
+	}
+	rel2()
+
+	r.EgressStrategy = "ip_hash"
+	sticky, relS, _, err := m.chooseForClient(r, nil, "203.0.113.88")
+	if err != nil {
+		t.Fatal(err)
+	}
+	relS()
+	for i := 0; i < 12; i++ {
+		got, relG, _, err := m.chooseForClient(r, nil, "203.0.113.88")
+		if err != nil {
+			t.Fatal(err)
+		}
+		relG()
+		if got.EgressNodeId != sticky.EgressNodeId {
+			t.Fatalf("egress ip_hash did not stick client IP: expected %d, got %d", sticky.EgressNodeId, got.EgressNodeId)
+		}
+	}
+
 	for _, p := range r.EgressPeers[:2] {
 		for i := 0; i < 3; i++ {
 			m.outcome(peerKey(peerRule(r, p)), errors.New("unreachable"))

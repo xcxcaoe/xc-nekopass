@@ -60,3 +60,49 @@ const strategyMap = new Map<string, BalanceStrategyOption>(BALANCE_STRATEGIES.ma
 export function balanceStrategyInfo(value?: string): BalanceStrategyOption {
   return strategyMap.get(value || 'random') || strategyMap.get('random')!
 }
+
+export interface EgressStrategyOption {
+  value: 'least_traffic' | 'ip_hash' | 'least_connections' | 'round_robin' | 'random'
+  label: string
+  howItWorks: string
+  recommendedFor: string
+}
+
+export const EGRESS_GROUP_STRATEGIES: EgressStrategyOption[] = [
+  {
+    value: 'least_traffic',
+    label: '加权真实流量均衡（推荐 · 按权重与实际吞吐分摊）',
+    howItWorks: '实时统计各出口节点的近期转发吞吐（30 秒半衰期）与累计字节，按配置权重归一化后优先选择流量负载最低的健康出口（全部主出口故障时自动切入热备出口）。',
+    recommendedFor: '多台带宽/流量包规格不同的出口中转机分摊 4K 视频、下载或高并发大流量，避免某台出口被打满。',
+  },
+  {
+    value: 'ip_hash',
+    label: '源 IP 粘滞 / 会话保持（同用户固定出口）',
+    howItWorks: '对客户端源 IP 按出口权重做稳定 FNV-1a 哈希，同一用户始终走同一台出口节点，不同用户自动分散；该出口健康探测异常时自动平滑切到其他健康出口。',
+    recommendedFor: '多出口中转配合解锁流媒体、AI 服务或游戏账号登录，防止同一用户的出口 IP 频繁切换触发风控。',
+  },
+  {
+    value: 'least_connections',
+    label: '加权最少连接（按权重与活跃连接数分摊）',
+    howItWorks: '按各出口节点的活跃并发连接数与权重比值，优先选择当前并发压力最低的健康出口节点。',
+    recommendedFor: '多台出口节点承载大量中短连接（网页、API 与常规代理并发）。',
+  },
+  {
+    value: 'round_robin',
+    label: '加权轮询（按权重平滑循环分配）',
+    howItWorks: '采用平滑加权轮询，严格按各出口节点设置的权重比例依次分配新连接。',
+    recommendedFor: '各出口节点网络质量接近、按固定比例（如 2:1）均分连接数的场景。',
+  },
+  {
+    value: 'random',
+    label: '加权随机（按权重随机抽取）',
+    howItWorks: '按各健康出口节点的权重比例随机抽取一台进行中转。',
+    recommendedFor: '简单无状态多出口分流场景。',
+  },
+]
+
+const egressMap = new Map<string, EgressStrategyOption>(EGRESS_GROUP_STRATEGIES.map(item => [item.value, item]))
+
+export function egressStrategyInfo(value?: string): EgressStrategyOption {
+  return egressMap.get(value || 'least_connections') || egressMap.get('least_connections')!
+}

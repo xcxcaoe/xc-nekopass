@@ -152,3 +152,70 @@ func TestGroupFinalSnapshotReleasesDraftReferences(t *testing.T) {
 		t.Fatal("snapshot retains temporary candidate rules")
 	}
 }
+
+func TestNodeAndGroupApplyDefaultRuleBalanceAndEgressStrategies(t *testing.T) {
+	f := newSecurityFixture(t)
+	ctx := context.Background()
+	var nodeID int64
+	if err := f.p.QueryRow(ctx, `INSERT INTO nodes(name,token_hash,enabled,ingress_enabled,allow_direct,protocol_version) VALUES($1,$2,true,true,true,34) RETURNING id`, "bal-node-"+Secret()[:6], Hash(Secret())).Scan(&nodeID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		f.p.Exec(ctx, "DELETE FROM rule_usage WHERE node_id=$1", nodeID)
+		f.p.Exec(ctx, "DELETE FROM rules WHERE node_id=$1", nodeID)
+		f.p.Exec(ctx, "DELETE FROM grants WHERE node_id=$1", nodeID)
+		f.p.Exec(ctx, "DELETE FROM nodes WHERE id=$1", nodeID)
+	})
+	testAuthorize(t, f.p, f.user, nodeID)
+	w := f.request(f.user, "rules", "POST", RuleInput{NodeID: nodeID, Name: "r1", Targets: []string{"1.1.1.1:443", "8.8.8.8:443"}, Balance: "random", Enabled: true})
+	securityStatus(t, w, 200)
+	var created struct{ ID int64 }
+	json.Unmarshal(w.Body.Bytes(), &created)
+
+	// 1. Egress group supports least_traffic and ip_hash strategies
+	for _, strat := range []string{"least_traffic", "ip_hash"} {
+		eg := nodeGroupInput{Name: "eg-" + strat + "-" + Secret()[:5], GroupKind: "egress", Enabled: true, Strategy: strat, HealthIntervalSeconds: 5, HealthFailures: 3, HealthSuccesses: 2}
+		res := f.request(f.admin, "admin/node-groups", "POST", eg)
+		securityStatus(t, res, 200)
+		var g struct{ ID int64 }
+		json.Unmarshal(res.Body.Bytes(), &g)
+		t.Cleanup(func() {
+			f.p.Exec(ctx, "DELETE FROM user_node_groups WHERE group_id=$1", g.ID)
+			f.p.Exec(ctx, "DELETE FROM plan_node_groups WHERE group_id=$1", g.ID)
+			f.p.Exec(ctx, "DELETE FROM node_groups WHERE id=$1", g.ID)
+		})
+	}
+
+	// 2. Ingress group apply_rule_balance updates all member rules immediately
+	ig := nodeGroupInput{
+		Name:                  "ig-" + Secret()[:5],
+		GroupKind:             "ingress",
+		Enabled:               true,
+		Strategy:              "least_connections",
+		DefaultRuleBalance:    "ip_hash",
+		ApplyRuleBalance:      true,
+		NodeIDs:               []int64{nodeID},
+		HealthIntervalSeconds: 5,
+		HealthFailures:        3,
+		HealthSuccesses:       2,
+	}
+	res := f.request(f.admin, "admin/node-groups", "POST", ig)
+	securityStatus(t, res, 200)
+	var igCreated struct {
+		ID                      int64 `json:"id"`
+		AppliedRuleBalanceCount int64 `json:"applied_rule_balance_count"`
+	}
+	json.Unmarshal(res.Body.Bytes(), &igCreated)
+	t.Cleanup(func() {
+		f.p.Exec(ctx, "DELETE FROM user_node_groups WHERE group_id=$1", igCreated.ID)
+		f.p.Exec(ctx, "DELETE FROM plan_node_groups WHERE group_id=$1", igCreated.ID)
+		f.p.Exec(ctx, "DELETE FROM node_groups WHERE id=$1", igCreated.ID)
+	})
+	if igCreated.AppliedRuleBalanceCount < 1 {
+		t.Fatalf("expected group apply_rule_balance to update rule, got %d", igCreated.AppliedRuleBalanceCount)
+	}
+	var gotBal string
+	if err := f.p.QueryRow(ctx, "SELECT balance FROM rules WHERE id=$1", created.ID).Scan(&gotBal); err != nil || gotBal != "ip_hash" {
+		t.Fatalf("expected rule balance ip_hash, got %q (%v)", gotBal, err)
+	}
+}

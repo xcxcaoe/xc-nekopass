@@ -23,6 +23,8 @@ type nodeGroupInput struct {
 	IngressTLSPort        int               `json:"ingress_tls_port"`
 	IngressQUICHopPorts   string            `json:"ingress_quic_hop_ports"`
 	IngressProtocolMode   string            `json:"ingress_protocol_mode,omitempty"`
+	DefaultRuleBalance    string            `json:"default_rule_balance,omitempty"`
+	ApplyRuleBalance      bool              `json:"apply_rule_balance,omitempty"`
 	GroupKind             string            `json:"group_kind"`
 	DefaultRuleID         int64             `json:"default_rule_id"`
 	GrantAllPlans         bool              `json:"grant_all_plans"`
@@ -65,6 +67,13 @@ func (v *nodeGroupInput) normalize() error {
 	if v.IngressProtocolMode != "" && v.IngressProtocolMode != "both" && v.IngressProtocolMode != "tcp_only" && v.IngressProtocolMode != "udp_only" {
 		return errors.New("入站转发协议模式无效")
 	}
+	v.DefaultRuleBalance = strings.ToLower(strings.TrimSpace(v.DefaultRuleBalance))
+	if v.DefaultRuleBalance == "" {
+		v.DefaultRuleBalance = "least_traffic"
+	}
+	if !validRuleBalance(v.DefaultRuleBalance) {
+		return errors.New("默认规则负载均衡策略无效")
+	}
 	if v.DefaultRuleID < 0 {
 		return errors.New("默认兜底规则无效")
 	}
@@ -86,7 +95,7 @@ func (v *nodeGroupInput) normalize() error {
 	if v.AllowedSNI == nil {
 		v.AllowedSNI = []string{}
 	}
-	if v.Strategy != "round_robin" && v.Strategy != "random" && v.Strategy != "least_connections" {
+	if v.Strategy != "round_robin" && v.Strategy != "random" && v.Strategy != "least_connections" && v.Strategy != "least_traffic" && v.Strategy != "ip_hash" {
 		return errors.New("节点组负载策略无效")
 	}
 	if v.HealthIntervalSeconds < 2 || v.HealthIntervalSeconds > 60 || v.HealthFailures < 1 || v.HealthFailures > 20 || v.HealthSuccesses < 1 || v.HealthSuccesses > 20 {

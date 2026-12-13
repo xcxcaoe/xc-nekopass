@@ -390,9 +390,7 @@ func (e *Engine) forwardPrepared(l *listener, client net.Conn, addresses proxyAd
 	rate := connectionRate(target, l.rule)
 	defer a.beginMeter(rate)()
 	ctx = context.WithValue(ctx, meteringKey{}, rate)
-	if targetTraffic != nil {
-		ctx = context.WithValue(ctx, targetTrafficKey{}, targetTraffic)
-	}
+	ctx = context.WithValue(ctx, targetTrafficKey{}, targetTraffic)
 	if err = writeProxy(target, l.rule.ProxySend, addresses, e.node.Load().GetProxyNyanpassCompat()); err != nil {
 		target.Close()
 		return
@@ -479,7 +477,7 @@ type activityKey struct{}
 
 func copyData(ctx context.Context, dst, src net.Conn, a *Account, count *atomic.Int64, limits ...*rate.Limiter) error {
 	activity, _ := ctx.Value(activityKey{}).(*atomic.Int64)
-	targetTraffic, _ := ctx.Value(targetTrafficKey{}).(*atomic.Int64)
+	targetTraffic, _ := ctx.Value(targetTrafficKey{}).(trafficRecorder)
 	rate, ok := ctx.Value(meteringKey{}).(int64)
 	if !ok {
 		rate = 10000
@@ -513,9 +511,7 @@ func copyData(ctx context.Context, dst, src net.Conn, a *Account, count *atomic.
 			}
 			reservation.finish(written)
 			count.Add(int64(written))
-			if targetTraffic != nil && written > 0 {
-				targetTraffic.Add(int64(written))
-			}
+			targetTraffic.Add(int64(written))
 			remaining -= written
 			if err != nil {
 				return err

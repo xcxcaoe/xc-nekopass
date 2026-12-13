@@ -22,6 +22,8 @@ type NodeInput struct {
 	DenyTCPIngress         *bool               `json:"deny_tcp_ingress,omitempty"`
 	DenyUDPIngressCreation *bool               `json:"deny_udp_ingress_creation,omitempty"`
 	IngressProtocolMode    *string             `json:"ingress_protocol_mode,omitempty"`
+	DefaultRuleBalance     *string             `json:"default_rule_balance,omitempty"`
+	ApplyRuleBalance       bool                `json:"apply_rule_balance,omitempty"`
 	IngressMultiplier      *billing.Rate       `json:"ingress_multiplier,omitempty"`
 	EgressMultiplier       *billing.Rate       `json:"egress_multiplier,omitempty"`
 	UDPIdleTimeoutSeconds  int                 `json:"udp_idle_timeout_seconds"`
@@ -112,7 +114,7 @@ func (s *Server) nodes(w http.ResponseWriter, r *http.Request) {
 	if !admin(w, r) {
 		return
 	}
-	rows, e := s.Pool.Query(r.Context(), `SELECT to_char(n.ingress_rate::numeric/10000,'FM9990.0000') AS ingress_multiplier,to_char(n.egress_rate::numeric/10000,'FM9990.0000') AS egress_multiplier,n.bandwidth_up_mbps,n.bandwidth_down_mbps,n.brutal_enabled,n.client_tcp_brutal_enabled,n.id,n.name,n.agent_version,n.update_supported,(SELECT jsonb_build_object('generation',u.generation,'version',u.version,'state',CASE WHEN u.state IN ('queued','running') AND u.requested_at<now()-interval '15 minutes' THEN 'unconfirmed' ELSE u.state END,'error',CASE WHEN u.state IN ('queued','running') AND u.requested_at<now()-interval '15 minutes' THEN '超过 15 分钟未收到更新结果，请检查节点连接及更新日志' ELSE u.error END,'requested_at',u.requested_at,'updated_at',u.updated_at) FROM node_updates u WHERE u.node_id=n.id) AS update_status,n.token,(n.instance_id<>'') AS bound,n.public_address,COALESCE(ipst.ipv4,'') AS reported_ipv4,COALESCE(ipst.ipv6,'') AS reported_ipv6,n.notes,n.enabled,n.listen_host,n.port_min,n.port_max,n.max_connections,n.dial_timeout_seconds,n.idle_timeout_seconds,n.udp_idle_timeout_seconds,n.probe_interval_seconds,n.disk_path,n.network_interfaces,n.ingress_enabled,n.deny_tcp_ingress,n.deny_udp_ingress_creation,CASE WHEN n.deny_tcp_ingress THEN 'udp_only' WHEN n.deny_udp_ingress_creation THEN 'tcp_only' ELSE 'both' END AS ingress_protocol_mode,n.allow_direct,n.tunnel_exit_enabled,n.tunnel_protocol,CASE WHEN n.tunnel_protocol IN ('plain_h2','tls_h2','random_h2') THEN 'h2' WHEN n.tunnel_protocol='tls_h3' THEN 'h3' WHEN n.tunnel_protocol IN ('plain_udp','dtls_udp','random_udp') THEN 'raw_udp' ELSE 'raw_tcp' END AS tunnel_transport,CASE WHEN n.tunnel_protocol IN ('tls_tcp','tls_h2','dtls_udp','tls_h3') THEN 'tls' WHEN n.tunnel_protocol IN ('random_tcp','random_h2','random_udp') THEN 'random' ELSE 'none' END AS tunnel_security,n.mux_config AS mux,n.random_config AS random,n.tls_config AS tls,n.tls_status,n.tls_error,n.tls_not_after,n.protocol_version,n.tunnel_listen_host,n.tunnel_listen_port,n.tunnel_public_host,n.last_seen,n.applied_revision,n.config_revision,n.sync_error,n.active_connections,n.probe,n.probe_received_at,COALESCE(n.last_seen>now()-interval '12 seconds',false) AS online,COALESCE((SELECT array_agg(group_id ORDER BY group_id) FROM node_group_members WHERE node_id=n.id),'{}') AS group_ids,COALESCE((SELECT array_agg(ingress_node_id ORDER BY ingress_node_id) FROM node_tunnel_links WHERE egress_node_id=n.id),'{}') AS allowed_ingress_ids,(SELECT count(*) FROM rules WHERE node_id=n.id) AS rule_count,(SELECT count(*) FROM rules WHERE node_id=n.id AND enabled AND protocol='tcp') AS active_tcp_rule_count,(SELECT count(*) FROM rules WHERE node_id=n.id AND enabled AND protocol='udp') AS active_udp_rule_count FROM nodes n LEFT JOIN node_ip_state ipst ON ipst.node_id=n.id ORDER BY n.id`)
+	rows, e := s.Pool.Query(r.Context(), `SELECT to_char(n.ingress_rate::numeric/10000,'FM9990.0000') AS ingress_multiplier,to_char(n.egress_rate::numeric/10000,'FM9990.0000') AS egress_multiplier,n.bandwidth_up_mbps,n.bandwidth_down_mbps,n.brutal_enabled,n.client_tcp_brutal_enabled,n.id,n.name,n.agent_version,n.update_supported,(SELECT jsonb_build_object('generation',u.generation,'version',u.version,'state',CASE WHEN u.state IN ('queued','running') AND u.requested_at<now()-interval '15 minutes' THEN 'unconfirmed' ELSE u.state END,'error',CASE WHEN u.state IN ('queued','running') AND u.requested_at<now()-interval '15 minutes' THEN '超过 15 分钟未收到更新结果，请检查节点连接及更新日志' ELSE u.error END,'requested_at',u.requested_at,'updated_at',u.updated_at) FROM node_updates u WHERE u.node_id=n.id) AS update_status,n.token,(n.instance_id<>'') AS bound,n.public_address,COALESCE(ipst.ipv4,'') AS reported_ipv4,COALESCE(ipst.ipv6,'') AS reported_ipv6,n.notes,n.enabled,n.listen_host,n.port_min,n.port_max,n.max_connections,n.dial_timeout_seconds,n.idle_timeout_seconds,n.udp_idle_timeout_seconds,n.probe_interval_seconds,n.disk_path,n.network_interfaces,n.ingress_enabled,n.deny_tcp_ingress,n.deny_udp_ingress_creation,CASE WHEN n.deny_tcp_ingress THEN 'udp_only' WHEN n.deny_udp_ingress_creation THEN 'tcp_only' ELSE 'both' END AS ingress_protocol_mode,n.default_rule_balance,n.allow_direct,n.tunnel_exit_enabled,n.tunnel_protocol,CASE WHEN n.tunnel_protocol IN ('plain_h2','tls_h2','random_h2') THEN 'h2' WHEN n.tunnel_protocol='tls_h3' THEN 'h3' WHEN n.tunnel_protocol IN ('plain_udp','dtls_udp','random_udp') THEN 'raw_udp' ELSE 'raw_tcp' END AS tunnel_transport,CASE WHEN n.tunnel_protocol IN ('tls_tcp','tls_h2','dtls_udp','tls_h3') THEN 'tls' WHEN n.tunnel_protocol IN ('random_tcp','random_h2','random_udp') THEN 'random' ELSE 'none' END AS tunnel_security,n.mux_config AS mux,n.random_config AS random,n.tls_config AS tls,n.tls_status,n.tls_error,n.tls_not_after,n.protocol_version,n.tunnel_listen_host,n.tunnel_listen_port,n.tunnel_public_host,n.last_seen,n.applied_revision,n.config_revision,n.sync_error,n.active_connections,n.probe,n.probe_received_at,COALESCE(n.last_seen>now()-interval '12 seconds',false) AS online,COALESCE((SELECT array_agg(group_id ORDER BY group_id) FROM node_group_members WHERE node_id=n.id),'{}') AS group_ids,COALESCE((SELECT array_agg(ingress_node_id ORDER BY ingress_node_id) FROM node_tunnel_links WHERE egress_node_id=n.id),'{}') AS allowed_ingress_ids,(SELECT count(*) FROM rules WHERE node_id=n.id) AS rule_count,(SELECT count(*) FROM rules WHERE node_id=n.id AND enabled AND protocol='tcp') AS active_tcp_rule_count,(SELECT count(*) FROM rules WHERE node_id=n.id AND enabled AND protocol='udp') AS active_udp_rule_count FROM nodes n LEFT JOIN node_ip_state ipst ON ipst.node_id=n.id ORDER BY n.id`)
 	s.sendRows(w, rows, e)
 }
 func (s *Server) saveNode(w http.ResponseWriter, r *http.Request) { s.saveNodePart(w, r, "full") }
@@ -382,6 +384,29 @@ func (s *Server) saveNodePart(w http.ResponseWriter, r *http.Request, part strin
 		s.dbError(w, err)
 		return
 	}
+	appliedBalanceCount := int64(0)
+	if v.DefaultRuleBalance != nil {
+		bal := strings.ToLower(strings.TrimSpace(*v.DefaultRuleBalance))
+		if bal == "" {
+			bal = "least_traffic"
+		}
+		if !validRuleBalance(bal) {
+			fail(w, 400, "默认规则负载均衡策略无效")
+			return
+		}
+		if _, err := tx.Exec(ctx, "UPDATE nodes SET default_rule_balance=$2 WHERE id=$1", id, bal); err != nil {
+			s.dbError(w, err)
+			return
+		}
+		if v.ApplyRuleBalance {
+			tag, err := tx.Exec(ctx, "UPDATE rules SET balance=$2 WHERE node_id=$1 OR ingress_group_id IN (SELECT group_id FROM node_group_members WHERE node_id=$1)", id, bal)
+			if err != nil {
+				s.dbError(w, err)
+				return
+			}
+			appliedBalanceCount = tag.RowsAffected()
+		}
+	}
 	if _, err := tx.Exec(ctx, "UPDATE nodes SET bandwidth_up_mbps=$2,bandwidth_down_mbps=$3,brutal_enabled=$4,client_tcp_brutal_enabled=$5 WHERE id=$1", id, *v.BandwidthUpMbps, *v.BandwidthDownMbps, *v.BrutalEnabled, *v.ClientTCPBrutalEnabled); err != nil {
 		s.dbError(w, err)
 		return
@@ -548,7 +573,7 @@ func (s *Server) saveNodePart(w http.ResponseWriter, r *http.Request, part strin
 		s.dbError(w, e)
 		return
 	}
-	result := map[string]any{"id": id, "token": token, "random": v.Random}
+	result := map[string]any{"id": id, "token": token, "random": v.Random, "applied_rule_balance_count": appliedBalanceCount}
 	writeJSON(w, 200, result)
 }
 func (s *Server) deleteNode(w http.ResponseWriter, r *http.Request) {
@@ -666,7 +691,7 @@ func (s *Server) nodeGroups(w http.ResponseWriter, r *http.Request) {
 	if !admin(w, r) {
 		return
 	}
-	rows, e := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.description,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.ingress_protocol_mode,g.group_kind,COALESCE(g.default_rule_id,0) AS default_rule_id,g.tls_inbound_only,g.allow_empty_sni,g.allowed_sni,COALESCE(g.dns_config->>'enabled','false')='true' AS dns_enabled,g.dns_status,g.enabled,g.sort_order,g.strategy,g.health_interval_seconds,g.health_failures,g.health_successes,COALESCE((SELECT jsonb_agg(jsonb_build_object('node_id',node_id,'role',role,'weight',weight) ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'[]') AS members,COALESCE((SELECT array_agg(node_id ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'{}') AS node_ids,(SELECT count(*) FROM plan_node_groups WHERE group_id=g.id) AS plan_count,(SELECT count(*) FROM rules r WHERE r.ingress_group_id=g.id OR r.egress_group_id=g.id) AS rule_count,(SELECT count(*) FROM rules r WHERE r.ingress_group_id=g.id AND r.enabled AND r.protocol='tcp') AS active_tcp_rule_count,(SELECT count(*) FROM rules r WHERE r.ingress_group_id=g.id AND r.enabled AND r.protocol='udp') AS active_udp_rule_count,(SELECT count(*) FROM rules r JOIN node_group_members m ON m.node_id=r.node_id WHERE m.group_id=g.id AND r.ingress_group_id IS NULL) AS unmigrated_rule_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled) AS ingress_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled AND n.last_seen>now()-interval '12 seconds') AS online_count FROM node_groups g ORDER BY g.sort_order,g.id`)
+	rows, e := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.description,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.ingress_protocol_mode,g.default_rule_balance,g.group_kind,COALESCE(g.default_rule_id,0) AS default_rule_id,g.tls_inbound_only,g.allow_empty_sni,g.allowed_sni,COALESCE(g.dns_config->>'enabled','false')='true' AS dns_enabled,g.dns_status,g.enabled,g.sort_order,g.strategy,g.health_interval_seconds,g.health_failures,g.health_successes,COALESCE((SELECT jsonb_agg(jsonb_build_object('node_id',node_id,'role',role,'weight',weight) ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'[]') AS members,COALESCE((SELECT array_agg(node_id ORDER BY node_id) FROM node_group_members WHERE group_id=g.id),'{}') AS node_ids,(SELECT count(*) FROM plan_node_groups WHERE group_id=g.id) AS plan_count,(SELECT count(*) FROM rules r WHERE r.ingress_group_id=g.id OR r.egress_group_id=g.id) AS rule_count,(SELECT count(*) FROM rules r WHERE r.ingress_group_id=g.id AND r.enabled AND r.protocol='tcp') AS active_tcp_rule_count,(SELECT count(*) FROM rules r WHERE r.ingress_group_id=g.id AND r.enabled AND r.protocol='udp') AS active_udp_rule_count,(SELECT count(*) FROM rules r JOIN node_group_members m ON m.node_id=r.node_id WHERE m.group_id=g.id AND r.ingress_group_id IS NULL) AS unmigrated_rule_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled) AS ingress_count,(SELECT count(*) FROM node_group_members m JOIN nodes n ON n.id=m.node_id WHERE m.group_id=g.id AND m.role<>'disabled' AND n.enabled AND n.ingress_enabled AND n.last_seen>now()-interval '12 seconds') AS online_count FROM node_groups g ORDER BY g.sort_order,g.id`)
 	s.sendRows(w, rows, e)
 }
 func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
@@ -840,7 +865,7 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	allowedSNIJSON, _ := json.Marshal(v.AllowedSNI)
-	tag, e := tx.Exec(ctx, "UPDATE node_groups SET name=$2,description=$3,enabled=$4,sort_order=$5,strategy=$6,health_interval_seconds=$7,health_failures=$8,health_successes=$9,public_address=$10,ingress_tls_port=$11,ingress_quic_hop_ports=$12,ingress_protocol_mode=$13,group_kind=$14,default_rule_id=NULLIF($15,0),tls_inbound_only=$16,allow_empty_sni=$17,allowed_sni=$18 WHERE id=$1", id, v.Name, v.Description, v.Enabled, v.SortOrder, v.Strategy, v.HealthIntervalSeconds, v.HealthFailures, v.HealthSuccesses, v.PublicAddress, v.IngressTLSPort, v.IngressQUICHopPorts, v.IngressProtocolMode, v.GroupKind, v.DefaultRuleID, tlsOnly, v.AllowEmptySNI, allowedSNIJSON)
+	tag, e := tx.Exec(ctx, "UPDATE node_groups SET name=$2,description=$3,enabled=$4,sort_order=$5,strategy=$6,health_interval_seconds=$7,health_failures=$8,health_successes=$9,public_address=$10,ingress_tls_port=$11,ingress_quic_hop_ports=$12,ingress_protocol_mode=$13,group_kind=$14,default_rule_id=NULLIF($15,0),tls_inbound_only=$16,allow_empty_sni=$17,allowed_sni=$18,default_rule_balance=$19 WHERE id=$1", id, v.Name, v.Description, v.Enabled, v.SortOrder, v.Strategy, v.HealthIntervalSeconds, v.HealthFailures, v.HealthSuccesses, v.PublicAddress, v.IngressTLSPort, v.IngressQUICHopPorts, v.IngressProtocolMode, v.GroupKind, v.DefaultRuleID, tlsOnly, v.AllowEmptySNI, allowedSNIJSON, v.DefaultRuleBalance)
 	if e != nil {
 		s.dbError(w, e)
 		return
@@ -893,6 +918,21 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	appliedBalanceCount := int64(0)
+	if v.ApplyRuleBalance && v.GroupKind != "egress" {
+		if len(v.NodeIDs) > 0 {
+			if _, e = tx.Exec(ctx, "UPDATE nodes SET default_rule_balance=$2 WHERE id=ANY($1::bigint[]) AND ingress_enabled", v.NodeIDs, v.DefaultRuleBalance); e != nil {
+				s.dbError(w, e)
+				return
+			}
+		}
+		tag, err := tx.Exec(ctx, "UPDATE rules SET balance=$2 WHERE ingress_group_id=$1 OR (ingress_group_id IS NULL AND node_id=ANY(COALESCE($3::bigint[],'{}')))", id, v.DefaultRuleBalance, v.NodeIDs)
+		if err != nil {
+			s.dbError(w, err)
+			return
+		}
+		appliedBalanceCount = tag.RowsAffected()
+	}
 	if v.Enabled && v.GroupKind != "egress" {
 		if e = checkGroupMemberSNIConflicts(ctx, tx, id); e != nil {
 			fail(w, 409, e.Error())
@@ -939,7 +979,7 @@ func (s *Server) saveNodeGroup(w http.ResponseWriter, r *http.Request) {
 		s.dbError(w, e)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"id": id, "migrated_count": migratedCount})
+	writeJSON(w, 200, map[string]any{"id": id, "migrated_count": migratedCount, "applied_rule_balance_count": appliedBalanceCount})
 }
 func (s *Server) deleteNodeGroup(w http.ResponseWriter, r *http.Request) {
 	if !admin(w, r) {
