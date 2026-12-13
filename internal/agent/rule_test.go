@@ -151,3 +151,68 @@ func TestRuleLimiterSharedBothDirections(t *testing.T) {
 		t.Fatalf("rule combined limit %v", elapsed)
 	}
 }
+
+func TestLeastTrafficIPHashFailoverAndCooldown(t *testing.T) {
+	// 1. least_traffic prefers target with lower real forwarded traffic
+	r := newRuleRuntime(&pb.Rule{Targets: []string{"t0", "t1", "t2"}, Balance: "least_traffic"})
+	r.targetTrafficCounter(0).Add(10 << 20)
+	r.targetTrafficCounter(2).Add(5 << 20)
+	chosen := r.selectTargetFor(nil, "198.51.100.1")
+	if chosen != 1 {
+		t.Fatalf("expected least_traffic to select target 1, got %d", chosen)
+	}
+	r.releaseTarget(chosen)
+
+	// 2. ip_hash sticks same client IP to same target and falls over cleanly when excluded or cooled down
+	r = newRuleRuntime(&pb.Rule{Targets: []string{"t0", "t1", "t2"}, Balance: "ip_hash"})
+	first := r.selectTargetFor(nil, "203.0.113.10")
+	r.releaseTarget(first)
+	for i := 0; i < 15; i++ {
+		got := r.selectTargetFor(nil, "203.0.113.10")
+		r.releaseTarget(got)
+		if got != first {
+			t.Fatalf("ip_hash did not stick client IP: expected %d, got %d", first, got)
+		}
+	}
+	// Trigger cooldown on the sticky target and verify automatic failover to next healthy target
+	r.recordTargetFailure(first)
+	r.recordTargetFailure(first)
+	next := r.selectTargetFor(nil, "203.0.113.10")
+	r.releaseTarget(next)
+	if next == first {
+		t.Fatalf("expected cooled-down target %d to be skipped", first)
+	}
+
+	// 3. failover strictly uses primary target 0 until cooled down, then shifts to 1 and recovers
+	r = newRuleRuntime(&pb.Rule{Targets: []string{"primary", "backup"}, Balance: "failover"})
+	for i := 0; i < 5; i++ {
+		got := r.selectTargetFor(nil, "")
+		r.releaseTarget(got)
+		if got != 0 {
+			t.Fatalf("expected failover to pick primary 0, got %d", got)
+		}
+	}
+	r.recordTargetFailure(0)
+	r.recordTargetFailure(0)
+	if got := r.selectTargetFor(nil, ""); got != 1 {
+		t.Fatalf("expected failover to switch to backup 1 after primary cooldown, got %d", got)
+	} else {
+		r.releaseTarget(got)
+	}
+	r.recordTargetSuccess(0)
+	if got := r.selectTargetFor(nil, ""); got != 0 {
+		t.Fatalf("expected failover to return to primary 0 after recovery, got %d", got)
+	} else {
+		r.releaseTarget(got)
+	}
+	// If all targets are cooled down, fallback still returns a valid target instead of -1
+	r.recordTargetFailure(0)
+	r.recordTargetFailure(0)
+	r.recordTargetFailure(1)
+	r.recordTargetFailure(1)
+	if got := r.selectTargetFor(nil, ""); got < 0 {
+		t.Fatalf("expected fallback target when all targets cooled down, got %d", got)
+	} else {
+		r.releaseTarget(got)
+	}
+}

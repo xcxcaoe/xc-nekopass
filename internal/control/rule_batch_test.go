@@ -160,6 +160,11 @@ func TestRuleBatchEditSharedTLSPreservesSNIRouting(t *testing.T) {
 		securityStatus(t, f.request(f.user, "rules/batch", "POST", map[string]any{"ids": []int64{rule.ID}, "action": "edit", "patch": patch}), expected)
 	}
 	edit(map[string]any{"balance": "round_robin", "proxy_send_enabled": true}, 200)
+	edit(map[string]any{"balance": "least_traffic"}, 200)
+	edit(map[string]any{"balance": "ip_hash"}, 200)
+	edit(map[string]any{"balance": "failover"}, 200)
+	edit(map[string]any{"balance": "round_robin"}, 200)
+	edit(map[string]any{"balance": "invalid_strategy"}, 400)
 	edit(map[string]any{"proxy_accept_enabled": true}, 400)
 	edit(map[string]any{"proxy_accept_enabled": false}, 400)
 	edit(map[string]any{"node_id": node + 100000000}, 400)

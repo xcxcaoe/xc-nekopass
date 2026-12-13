@@ -613,7 +613,11 @@ func (e *Engine) runQUICSession(s *quicSession) {
 	stopListener := context.AfterFunc(l.ctx, func() { s.cancel() })
 	defer stopListener()
 
-	target, release, err := route.runtime.dialDatagram(s.ctx, &e.udpQueued)
+	clientIP := ""
+	if rt := s.reply.Load(); rt != nil {
+		clientIP = rt.source.Addr().Unmap().String()
+	}
+	target, release, targetTraffic, err := route.runtime.dialDatagramForClient(s.ctx, &e.udpQueued, clientIP)
 	if err != nil {
 		return
 	}
@@ -666,6 +670,9 @@ func (e *Engine) runQUICSession(s *quicSession) {
 				return
 			}
 			count.Add(int64(written))
+			if targetTraffic != nil && written > 0 {
+				targetTraffic.Add(int64(written))
+			}
 			if s.activeFlag.Load() == 0 {
 				s.activeFlag.Store(1)
 			}
@@ -717,6 +724,9 @@ func (e *Engine) runQUICSession(s *quicSession) {
 				return
 			}
 			count.Add(int64(written))
+			if targetTraffic != nil && written > 0 {
+				targetTraffic.Add(int64(written))
+			}
 		}
 	}
 }

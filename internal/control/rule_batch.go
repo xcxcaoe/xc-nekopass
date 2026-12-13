@@ -33,7 +33,7 @@ func (p *RuleBatchPatch) validate() error {
 	if p.NodeID != nil && *p.NodeID <= 0 || p.IngressGroupID != nil && *p.IngressGroupID <= 0 || p.EgressNodeID != nil && *p.EgressNodeID < 0 || p.EgressGroupID != nil && *p.EgressGroupID < 0 || p.EgressGroupID != nil && p.EgressNodeID != nil && *p.EgressGroupID != 0 && *p.EgressNodeID != 0 {
 		return errors.New("入口或出口节点无效")
 	}
-	if p.Balance != nil && *p.Balance != "random" && *p.Balance != "round_robin" && *p.Balance != "least_connections" {
+	if p.Balance != nil && !validRuleBalance(*p.Balance) {
 		return errors.New("负载均衡策略无效")
 	}
 	return nil

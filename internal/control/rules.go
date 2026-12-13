@@ -19,6 +19,15 @@ import (
 	"github.com/nekopass/nekopass/internal/tunnel"
 )
 
+func validRuleBalance(v string) bool {
+	switch v {
+	case "random", "round_robin", "least_connections", "least_traffic", "ip_hash", "failover":
+		return true
+	default:
+		return false
+	}
+}
+
 type RuleInput struct {
 	TLSInboundID      int64                `json:"tls_inbound_id"`
 	SNINames          []string             `json:"sni_names"`
@@ -144,7 +153,7 @@ func (in *RuleInput) normalize() error {
 	if in.Balance == "" {
 		in.Balance = "random"
 	}
-	if in.Balance != "random" && in.Balance != "round_robin" && in.Balance != "least_connections" {
+	if !validRuleBalance(in.Balance) {
 		return errors.New("负载均衡策略无效")
 	}
 	if in.ProxyAccept == "" {

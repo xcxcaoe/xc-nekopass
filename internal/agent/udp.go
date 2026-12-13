@@ -286,9 +286,17 @@ func resolveUDPTarget(raw string) string {
 }
 
 func (r *ruleRuntime) dialDatagram(ctx context.Context, queued *atomic.Int64) (net.Conn, func(), error) {
+	conn, release, _, err := r.dialDatagramForClient(ctx, queued, "")
+	return conn, release, err
+}
+
+func (r *ruleRuntime) dialDatagramForClient(ctx context.Context, queued *atomic.Int64, clientIP string) (net.Conn, func(), *atomic.Int64, error) {
 	tried := map[int]bool{}
 	for len(tried) < len(r.targets) {
-		i := r.selectTarget(tried)
+		i := r.selectTargetFor(tried, clientIP)
+		if i < 0 {
+			break
+		}
 		tried[i] = true
 		targetAddr := resolveUDPTarget(r.targets[i])
 		dialCtx, cancel := context.WithTimeout(ctx, r.dialTimeout)
@@ -304,6 +312,7 @@ func (r *ruleRuntime) dialDatagram(ctx context.Context, queued *atomic.Int64) (n
 		}
 		cancel()
 		if err == nil {
+			r.recordTargetSuccess(i)
 			if r.policy.EgressGroupId == 0 {
 				conn = &billedConn{Conn: conn, rate: ruleRate(r.policy)}
 			}
@@ -312,11 +321,12 @@ func (r *ruleRuntime) dialDatagram(ctx context.Context, queued *atomic.Int64) (n
 					releaseExit()
 				}
 				r.releaseTarget(i)
-			}, nil
+			}, r.targetTrafficCounter(i), nil
 		}
+		r.recordTargetFailure(i)
 		r.releaseTarget(i)
 	}
-	return nil, nil, errors.New("UDP target unavailable")
+	return nil, nil, nil, errors.New("UDP target unavailable")
 }
 
 func (e *Engine) runUDP(s *udpAssociation, a *Account, count *atomic.Int64) {
@@ -342,7 +352,7 @@ func (e *Engine) runUDP(s *udpAssociation, a *Account, count *atomic.Int64) {
 			}
 		}
 	}()
-	target, release, err := l.runtime.dialDatagram(s.ctx, &e.udpQueued)
+	target, release, targetTraffic, err := l.runtime.dialDatagramForClient(s.ctx, &e.udpQueued, s.source.Addr().Unmap().String())
 	if err != nil {
 		return
 	}
@@ -378,6 +388,9 @@ func (e *Engine) runUDP(s *udpAssociation, a *Account, count *atomic.Int64) {
 				return
 			}
 			count.Add(int64(written))
+			if targetTraffic != nil && written > 0 {
+				targetTraffic.Add(int64(written))
+			}
 			s.last.Store(time.Now().UnixNano())
 		}
 	}()
@@ -413,6 +426,9 @@ func (e *Engine) runUDP(s *udpAssociation, a *Account, count *atomic.Int64) {
 				return
 			}
 			count.Add(int64(written))
+			if targetTraffic != nil && written > 0 {
+				targetTraffic.Add(int64(written))
+			}
 		}
 	}
 }

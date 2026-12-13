@@ -4,6 +4,7 @@ import {ElMessage} from 'element-plus'
 import Icon from './Icon.vue'
 import EgressSelect from './EgressSelect.vue'
 import {egressChoices,egressValue,splitEgress} from './egress-options'
+import {BALANCE_STRATEGIES,balanceStrategyInfo} from './balance-strategies'
 import type {RuleEgressGroup,RuleIngressGroup} from './api'
 import type {Rule,RuleNode,RuleBatchPatch} from './api'
 
@@ -97,8 +98,12 @@ function submit(){
     <el-collapse-item title="高级选项（留空不更新）" name="advanced">
      <el-form-item label="负载均衡策略">
       <el-select v-model="form.balance" clearable @clear="clearField('balance')" placeholder="保持原策略" data-testid="batch-rule-balance">
-       <el-option label="随机" value="random"/><el-option label="轮询" value="round_robin"/><el-option label="最少连接" value="least_connections"/>
+       <el-option v-for="item in BALANCE_STRATEGIES" :key="item.value" :label="item.label" :value="item.value"/>
       </el-select>
+      <div v-if="form.balance" style="margin-top:6px;padding:8px 10px;border-radius:6px;background:var(--el-fill-color-light);font-size:12px;line-height:1.55;color:var(--el-text-color-regular)">
+       <div><strong>运作方式：</strong>{{ balanceStrategyInfo(form.balance).howItWorks }}</div>
+       <div style="margin-top:4px"><strong>推荐场景：</strong>{{ balanceStrategyInfo(form.balance).recommendedFor }}</div>
+      </div>
      </el-form-item>
      <el-form-item label="接受 Proxy Protocol">
       <el-select v-model="form.proxy_accept_enabled" clearable @clear="clearField('proxy_accept_enabled')" placeholder="保持原设置" :disabled="hasSharedTLS" data-testid="batch-rule-proxy-accept">
