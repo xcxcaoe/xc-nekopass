@@ -340,3 +340,8 @@ func (r *ruleRuntime) dialRouteForClient(ctx context.Context, clientIP string) (
 	}
 	return nil, nil, "", nil, last
 }
+
+func (r *ruleRuntime) configureNode(c *pb.NodeConfig) {
+	r.dialTimeout = time.Duration(c.DialTimeoutSeconds) * time.Second
+	r.idleTimeout = time.Duration(c.IdleTimeoutSeconds) * time.Second
+}
