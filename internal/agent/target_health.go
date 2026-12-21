@@ -51,6 +51,8 @@ type targetHealthMonitor struct {
 	wakeSession   chan struct{}
 	ctx           context.Context
 	cancel        context.CancelFunc
+	startOnce     sync.Once
+	started       bool
 	done          chan struct{}
 	sem           chan struct{}
 	wg            sync.WaitGroup
@@ -72,8 +74,26 @@ func newTargetHealthMonitor(e *Engine) *targetHealthMonitor {
 		done:          make(chan struct{}),
 		sem:           make(chan struct{}, maxTargetProbeConcurrency),
 	}
-	go m.run()
 	return m
+}
+
+func (m *targetHealthMonitor) start(parent context.Context) {
+	if m == nil {
+		return
+	}
+	m.startOnce.Do(func() {
+		m.mu.Lock()
+		m.started = true
+		hasRules := len(m.rules) > 0
+		m.mu.Unlock()
+		if parent != nil {
+			context.AfterFunc(parent, m.cancel)
+		}
+		go m.run()
+		if hasRules {
+			m.signalLoop()
+		}
+	})
 }
 
 func (m *targetHealthMonitor) close() {
@@ -81,7 +101,12 @@ func (m *targetHealthMonitor) close() {
 		return
 	}
 	m.cancel()
-	<-m.done
+	m.mu.Lock()
+	wasStarted := m.started
+	m.mu.Unlock()
+	if wasStarted {
+		<-m.done
+	}
 	m.wg.Wait()
 }
 
@@ -791,4 +816,10 @@ func (e *Engine) wakeControl() <-chan struct{} {
 		return nil
 	}
 	return e.targetHealth.wakeSession
+}
+
+func (e *Engine) startTargetHealth(ctx context.Context) {
+	if e.targetHealth != nil {
+		e.targetHealth.start(ctx)
+	}
 }

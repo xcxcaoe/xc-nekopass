@@ -163,4 +163,34 @@ func TestTargetHealthMonitorInstantCheckAndDialCallback(t *testing.T) {
 	if len(report.RuleTargetHealth) != 1 || report.RuleTargetHealth[0].RuleId != 77 {
 		t.Fatalf("expected rule target health snapshot, got %+v", report.RuleTargetHealth)
 	}
+
+	// Verify background periodic monitor loop also probes when started
+	engine.targetHealth.probeInterval = 50 * time.Millisecond
+	engine.targetHealth.updateRules(map[int64]*targetRuleSpec{
+		88: {ruleID: 88, protocol: "tcp", targets: []string{"good.example:443"}},
+	})
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	engine.startTargetHealth(bgCtx)
+	deadline := time.Now().Add(2 * time.Second)
+	foundBg := false
+	for time.Now().Before(deadline) {
+		rep, repErr := engine.Report()
+		if repErr != nil {
+			t.Fatal(repErr)
+		}
+		for _, rh := range rep.RuleTargetHealth {
+			if rh.RuleId == 88 && len(rh.Targets) == 1 && rh.Targets[0].Status == "ok" {
+				foundBg = true
+				break
+			}
+		}
+		if foundBg {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if !foundBg {
+		t.Fatal("expected background targetHealth loop to probe rule 88")
+	}
 }

@@ -28,6 +28,7 @@ func Run(ctx context.Context, e *Engine, server, token string) error {
 		return err
 	}
 	go e.collectProbe(ctx)
+	e.startTargetHealth(ctx)
 	for ctx.Err() == nil {
 		target, transport, err := controlEndpoint(server)
 		if err != nil {
