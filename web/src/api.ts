@@ -1,3 +1,5 @@
+import type { TargetHealthItem } from './target-health'
+
 export type TunnelRandom = {cipher:string;key:string}
 export type RuleBatchPatch={node_id?:number;ingress_group_id?:number;egress_node_id?:number;egress_group_id?:number;balance?:string;proxy_accept_enabled?:boolean;proxy_send_enabled?:boolean}
 export type OriginTLS={enabled:boolean;server_name:string;root_ca:string;alpn:string[]}
@@ -26,7 +28,7 @@ export type ProbeNode = { id: number; name: string; group_id: number; group_name
 export type ProbeHistoryPoint={at:number;cpu:number|null;memory:number|null;disk:number|null;disk_read:number|null;disk_write:number|null}
 export type AdminDashboard={generated_at:string;timezone:string;range:'24h'|'7d'|'30d';unit:'mbps'|'bytes';stats:{users:number;new_users:number;nodes:number;enabled_nodes:number;online_nodes:number;offline_nodes:number;rules:number;connections:number;recharge_cents:number;recharge_orders:number;waiting_tickets:number;high_tickets:number;medium_tickets:number;low_tickets:number;today_rx:number;today_tx:number;traffic_ready:boolean};traffic:{at:number;rx:number|null;tx:number|null}[];nodes:{id:number;name:string;enabled:boolean;online:boolean;metrics:Probe|null;history:ProbeHistoryPoint[]}[];orders:{id:number;order_no:string;user_id:number;username:string;kind:string;amount_cents:number;status:string;created_at:string}[];host:Probe|null}
 export type RuleInput = { tls_inbound_id?:number;sni_names?:string[];tls_alpn?:string[];origin_tls?:OriginTLS; protocol?: 'tcp'|'udp'; egress_group_id?:number; egress_node_id: number; user_id: number; node_id: number; ingress_group_id?: number; name: string; group_id: number; listen_port: number; targets: string[]; balance: string; speed_mbps: number; ip_limit: number; connection_limit: number; proxy_accept: string; proxy_send: string; proxy_trusted_cidrs: string[]; enabled: boolean }
-export type Rule = RuleInput & {quic_hop_ports?:string;ingress_group_name?:string; egress_group_name?:string; egress_node_name: string; egress_tunnel_protocol?: string; id: number; username: string; node_name: string; public_address: string; traffic_bytes: number; status: string; sync_error: string; group_name: string; last_seen: string | null; applied_revision: number }
+export type Rule = RuleInput & {quic_hop_ports?:string;ingress_group_name?:string; egress_group_name?:string; egress_node_name: string; egress_tunnel_protocol?: string; id: number; username: string; node_name: string; public_address: string; traffic_bytes: number; status: string; sync_error: string; group_name: string; last_seen: string | null; applied_revision: number; target_health?: TargetHealthItem[]; target_health_summary?: string }
 export type Group = { id: number; user_id: number; name: string; rule_count: number }
 export class APIError extends Error {
   constructor(message:string,readonly status:number,readonly code:string=''){super(message);this.name='APIError'}

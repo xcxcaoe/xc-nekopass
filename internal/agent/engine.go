@@ -88,6 +88,7 @@ type Engine struct {
 	ddnsClient       func() *ddns.Client
 	updateDirectory  string
 	updateStatus     *pb.UpdateStatus
+	targetHealth     *targetHealthMonitor
 }
 
 var buffers = sync.Pool{New: func() any { b := make([]byte, BufferSize); return &b }}
@@ -139,6 +140,7 @@ func NewEngine(s *State, maxConnections int64) (*Engine, error) {
 		e.counters[id] = v
 	}
 	e.egress = newEgressManager(e.h2, &e.udpQueued)
+	e.targetHealth = newTargetHealthMonitor(e)
 	return e, nil
 }
 func (e *Engine) Apply(c *pb.ControlMessage) error {
@@ -293,6 +295,7 @@ func (e *Engine) Apply(c *pb.ControlMessage) error {
 		l.runtime.egress = e.egress
 		l.runtime.h2 = e.h2
 		l.runtime.dialTarget = e.dialTarget
+		e.bindTargetHealth(l.runtime, r)
 		e.listeners[id] = l
 		count := e.counters[id]
 		if count == nil {
@@ -306,6 +309,10 @@ func (e *Engine) Apply(c *pb.ControlMessage) error {
 	errs = append(errs, e.configureTLSInbounds(c, restartListeners)...)
 	errs = append(errs, e.configureQUICInbounds(c, restartListeners)...)
 	errs = append(errs, e.configureUDP(c)...)
+	if e.targetHealth != nil {
+		e.targetHealth.updateRules(e.collectTargetRuleSpecsLocked(c))
+		e.targetHealth.enqueueChecks(c.TargetChecks)
+	}
 	e.syncError = strings.Join(errs, "; ")
 	if len(errs) == 0 {
 		e.revision = c.Revision
@@ -578,6 +585,9 @@ func (e *Engine) Report() (*pb.AgentMessage, error) {
 		defer a.mu.Unlock()
 	}
 	r := &pb.AgentMessage{ProtocolVersion: pb.CurrentVersion, AgentVersion: release.Version, UpdateSupported: e.updateDirectory != "", UpdateStatus: e.readUpdateStatus(), AcmeAck: e.acmeAck.Load(), Probe: e.probe.Load(), InstanceId: e.state.Instance, AppliedRevision: e.revision, Error: e.syncError, ActiveConnections: e.connections.Load(), DdnsStatus: e.ddnsStatus.Load(), PublicIp: e.publicIP.Load(), IpRecoveryStatus: e.ipRecoveryStatus.Load()}
+	if e.targetHealth != nil {
+		r.RuleTargetHealth, r.TargetCheckResults = e.targetHealth.report()
+	}
 	pending, err := e.state.RestorePending()
 	if err != nil {
 		return nil, err
@@ -680,6 +690,7 @@ func (e *Engine) Close() {
 		l.conn.Close()
 	}
 	e.mu.Unlock()
+	e.targetHealth.close()
 	e.egress.close()
 	e.h2.Close()
 	for _, server := range e.challengeServers {

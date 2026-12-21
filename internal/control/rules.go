@@ -357,6 +357,14 @@ func putRule(ctx context.Context, tx pgx.Tx, actor store.User, id int64, in Rule
 		}
 	}
 	_, e := tx.Exec(ctx, `UPDATE rules SET node_id=NULLIF($2,0),ingress_group_id=NULLIF($3,0),name=$4,group_id=NULLIF($5,0),listen_port=$6,target_host=$7,target_port=$8,enabled=$9,targets=$10,balance=$11,speed_mbps=$12,ip_limit=$13,connection_limit=$14,proxy_accept=$15,proxy_send=$16,proxy_trusted_cidrs=$17,egress_node_id=NULLIF($18,0),protocol=$19,tls_inbound_id=NULLIF($20,0),sni_names=$21,tls_alpn=$22,origin_tls=$23,egress_group_id=NULLIF($24,0),config_revision=(SELECT value+1 FROM revision WHERE id=1) WHERE id=$1`, id, in.NodeID, in.IngressGroupID, in.Name, in.GroupID, in.ListenPort, in.TargetHost, in.TargetPort, in.Enabled, targets, in.Balance, in.SpeedMbps, in.IPLimit, in.ConnectionLimit, in.ProxyAccept, in.ProxySend, trusted, in.EgressNodeID, in.Protocol, in.TLSInboundID, sni, alpn, origin, in.EgressGroupID)
+	if e == nil {
+		// Drop stale health snapshots when route/protocol changed or targets were removed.
+		if oldNodeID != in.NodeID || oldIngressGroupID != in.IngressGroupID || (oldProtocol != "" && oldProtocol != in.Protocol) {
+			_, e = tx.Exec(ctx, `DELETE FROM rule_target_health WHERE rule_id=$1`, id)
+		} else {
+			_, e = tx.Exec(ctx, `DELETE FROM rule_target_health WHERE rule_id=$1 AND target NOT IN (SELECT jsonb_array_elements_text($2::jsonb))`, id, targets)
+		}
+	}
 	if e == nil && in.NodeID != 0 {
 		_, e = tx.Exec(ctx, "INSERT INTO rule_usage(node_id,rule_id,user_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING", in.NodeID, id, in.UserID)
 	}
@@ -415,6 +423,14 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
  CASE WHEN r.ingress_group_id IS NOT NULL THEN COALESCE(NULLIF(ig.public_address,''), COALESCE((SELECT string_agg(COALESCE(NULLIF(mn.public_address,''),mn.name), ', ' ORDER BY mn.id) FROM node_group_members mm JOIN nodes mn ON mn.id=mm.node_id WHERE mm.group_id=r.ingress_group_id AND mm.role<>'disabled' AND mn.enabled AND mn.ingress_enabled),'')) ELSE COALESCE(n.public_address,'') END AS public_address,
  n.last_seen,COALESCE(n.sync_error,'') AS sync_error,COALESCE(n.applied_revision,0) AS applied_revision,
  COALESCE(g.name,'') AS group_name,GREATEST(COALESCE((SELECT sum(t.traffic) FROM all_rule_usage t WHERE t.rule_id=r.id),0)::bigint-r.traffic_baseline,0) AS traffic_bytes,
+ COALESCE(th.items,'[]'::jsonb) AS target_health,
+ CASE
+  WHEN th.error_targets>0 AND th.error_targets>=GREATEST(jsonb_array_length(r.targets),1) THEN 'unreachable'
+  WHEN th.error_targets>0 THEN 'degraded'
+  WHEN th.ok_targets>0 THEN 'ok'
+  WHEN th.checked_targets>0 THEN 'unknown'
+  ELSE 'pending'
+ END AS target_health_summary,
  CASE WHEN NOT r.enabled THEN 'disabled' WHEN NOT u.account_enabled THEN 'user_disabled' WHEN u.plan_id IS NULL THEN 'no_plan' WHEN NOT u.plan_enabled THEN 'plan_disabled' WHEN u.expires_at<=now() THEN 'expired'
  WHEN r.ingress_group_id IS NOT NULL AND (NOT COALESCE(ig.enabled,false) OR NOT EXISTS(SELECT 1 FROM user_node_groups ug WHERE ug.user_id=r.user_id AND ug.group_id=r.ingress_group_id) OR igc.usable_count=0 OR (r.egress_node_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM user_nodes un WHERE un.user_id=r.user_id AND un.node_id=r.egress_node_id))) THEN 'unauthorized'
  WHEN r.node_id IS NOT NULL AND (NOT n.ingress_enabled OR NOT EXISTS(SELECT 1 FROM user_nodes un WHERE un.user_id=r.user_id AND un.node_id=r.node_id) OR (r.egress_node_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM user_nodes un WHERE un.user_id=r.user_id AND un.node_id=r.egress_node_id))) THEN 'unauthorized'
@@ -454,6 +470,8 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
  WHEN r.node_id IS NOT NULL AND en.tunnel_protocol IN ('tls_tcp','plain_h2') AND (n.protocol_version<13 OR en.protocol_version<13) THEN 'upgrade_required'
  WHEN COALESCE(n.sync_error,'')<>'' OR COALESCE(en.sync_error,'')<>'' OR (r.ingress_group_id IS NOT NULL AND igc.has_sync_error) THEN 'failed'
  WHEN (r.node_id IS NOT NULL AND n.applied_revision<r.config_revision) OR (r.ingress_group_id IS NOT NULL AND igc.pending) OR (en.id IS NOT NULL AND en.applied_revision<r.config_revision) THEN 'pending'
+ WHEN th.error_targets>0 AND th.error_targets>=GREATEST(jsonb_array_length(r.targets),1) THEN 'target_unreachable'
+ WHEN th.error_targets>0 THEN 'target_degraded'
  ELSE 'active' END AS status
  FROM rules r
  JOIN user_entitlements u ON u.id=r.user_id
@@ -496,6 +514,41 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
    FROM rule_outbound_routes o JOIN nodes x ON x.id=o.egress_node_id WHERE r.egress_group_id IS NOT NULL AND o.rule_id=r.id
   ) c
  ) gc ON true
+ LEFT JOIN LATERAL (
+  SELECT
+   count(*) AS checked_targets,
+   count(*) FILTER (WHERE agg.status='error') AS error_targets,
+   count(*) FILTER (WHERE agg.status='ok') AS ok_targets,
+   COALESCE(jsonb_agg(jsonb_build_object(
+    'target', agg.target,
+    'status', agg.status,
+    'error_code', agg.error_code,
+    'error_message', agg.error_message,
+    'latency_ms', agg.latency_ms,
+    'checked_at', to_char(agg.checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
+    'node_id', agg.node_id,
+    'node_name', agg.node_name
+   ) ORDER BY agg.ord), '[]'::jsonb) AS items
+  FROM (
+   SELECT DISTINCT ON (rt.target)
+    rt.ord,
+    rt.target,
+    h.status,
+    h.error_code,
+    h.error_message,
+    h.latency_ms,
+    h.checked_at,
+    h.node_id,
+    hn.name AS node_name
+   FROM jsonb_array_elements_text(r.targets) WITH ORDINALITY AS rt(target, ord)
+   JOIN rule_target_health h ON h.rule_id=r.id AND h.target=rt.target AND h.checked_at>now()-interval '5 minutes'
+   JOIN nodes hn ON hn.id=h.node_id AND hn.enabled AND hn.last_seen>now()-interval '60 seconds'
+   ORDER BY rt.target,
+    CASE h.status WHEN 'error' THEN 0 WHEN 'unknown' THEN 1 ELSE 2 END ASC,
+    h.checked_at DESC,
+    h.latency_ms ASC
+  ) agg
+ ) th ON true
  WHERE $1 OR r.user_id=$2 ORDER BY r.id DESC`, u.IsAdmin, u.ID, len(settings.TargetDenyCIDRs) > 0, len(settings.ProxyTrustedCIDRs) == 0, pb.EncryptedTunnelVersion, pb.QUICInboundVersion)
 	if e != nil {
 		s.dbError(w, e)

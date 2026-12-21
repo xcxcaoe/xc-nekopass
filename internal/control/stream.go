@@ -441,7 +441,8 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 			return nil, e
 		}
 		rows, e = tx.Query(ctx, `
-			SELECT r.id,src.node_id,r.targets,r.user_id,u.quota_epoch,COALESCE(extract(epoch FROM LEAST(u.expires_at,CASE WHEN u.subscription_managed THEN u.next_reset_at ELSE NULL END))::bigint,0),r.protocol
+			SELECT r.id,src.node_id,r.targets,r.user_id,u.quota_epoch,COALESCE(extract(epoch FROM LEAST(u.expires_at,CASE WHEN u.subscription_managed THEN u.next_reset_at ELSE NULL END))::bigint,0),r.protocol,
+				(r.tls_inbound_id IS NOT NULL OR (r.ingress_group_id IS NOT NULL AND r.listen_port=0 AND jsonb_array_length(r.sni_names)>0))
 			FROM rules r
 			JOIN user_entitlements u ON u.id=r.user_id
 			JOIN rule_outbound_routes outbound ON outbound.rule_id=r.id AND outbound.egress_node_id=$1
@@ -464,7 +465,7 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 		for rows.Next() {
 			v := &pb.EgressRule{}
 			var targets []byte
-			if e = rows.Scan(&v.RuleId, &v.IngressNodeId, &targets, &v.UserId, &v.QuotaEpoch, &v.ExpiresUnix, &v.Protocol); e != nil {
+			if e = rows.Scan(&v.RuleId, &v.IngressNodeId, &targets, &v.UserId, &v.QuotaEpoch, &v.ExpiresUnix, &v.Protocol, &v.SharedSni); e != nil {
 				rows.Close()
 				return nil, e
 			}
@@ -598,6 +599,9 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 	if e = acceptPublicIPReport(ctx, tx, nodeID, r.PublicIp, settings); e != nil {
 		return nil, e
 	}
+	if e = acceptRuleTargetHealth(ctx, tx, nodeID, r); e != nil {
+		return nil, e
+	}
 	if e = updateControl(ctx, tx, nodeID, r, out); e != nil {
 		return nil, e
 	}
@@ -606,6 +610,12 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 	}
 	if e = tx.Commit(ctx); e != nil {
 		return nil, e
+	}
+	if s.Server != nil && s.Server.targetChecks != nil {
+		s.Server.targetChecks.deliverAll(r.TargetCheckResults)
+		if r.ProtocolVersion >= pb.TargetHealthVersion {
+			out.TargetChecks = s.Server.targetChecks.takeForNode(nodeID)
+		}
 	}
 	return out, nil
 }

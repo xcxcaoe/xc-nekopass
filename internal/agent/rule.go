@@ -48,6 +48,7 @@ type ruleRuntime struct {
 	idleTimeout         time.Duration
 	h2                  *h2Transport
 	dialTarget          func(context.Context, string, string) (net.Conn, error)
+	onDialResult        func(target string, latency time.Duration, err error)
 }
 
 func newRuleRuntime(r *pb.Rule) *ruleRuntime {
@@ -311,6 +312,7 @@ func (r *ruleRuntime) dialRouteForClient(ctx context.Context, clientIP string) (
 		var e error
 		var releaseExit func()
 		var egressBytes *atomic.Int64
+		dialStart := time.Now()
 		if r.policy.EgressGroupId != 0 {
 			c, releaseExit, egressBytes, e = r.egress.dialForClient(dialCtx, ctx, r.group.Load(), r.targets[i], false, clientIP)
 		} else if r.policy.EgressNodeId == 0 {
@@ -336,6 +338,9 @@ func (r *ruleRuntime) dialRouteForClient(ctx context.Context, clientIP string) (
 		}
 		if e == nil {
 			r.recordTargetSuccess(i)
+			if r.onDialResult != nil {
+				r.onDialResult(r.targets[i], time.Since(dialStart), nil)
+			}
 			if r.policy.EgressGroupId == 0 {
 				c = &billedConn{Conn: c, rate: ruleRate(r.policy)}
 			}
@@ -345,6 +350,9 @@ func (r *ruleRuntime) dialRouteForClient(ctx context.Context, clientIP string) (
 				}
 				r.releaseTarget(i)
 			}, r.targets[i], trafficRecorder{target: r.targetTrafficCounter(i), egress: egressBytes}, nil
+		}
+		if r.onDialResult != nil {
+			r.onDialResult(r.targets[i], 0, e)
 		}
 		r.recordTargetFailure(i)
 		r.releaseTarget(i)

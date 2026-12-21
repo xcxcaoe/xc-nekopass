@@ -130,6 +130,7 @@ func (e *Engine) configureTLSInbounds(c *pb.ControlMessage, restart bool) []stri
 				runtime.egress = e.egress
 				runtime.h2 = e.h2
 				runtime.dialTarget = e.dialTarget
+				e.bindTargetHealth(runtime, rule)
 				count := e.counters[rule.Id]
 				if count == nil {
 					count = &atomic.Int64{}

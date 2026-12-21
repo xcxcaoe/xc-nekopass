@@ -183,6 +183,7 @@ func (e *Engine) configureUDP(c *pb.ControlMessage) []string {
 		l.runtime.dialTarget = e.dialTarget
 		l.runtime.egress = e.egress
 		l.runtime.h2 = e.h2
+		e.bindTargetHealth(l.runtime, r)
 		e.udpListeners[id] = l
 		counter := e.counters[id]
 		if counter == nil {
@@ -323,6 +324,9 @@ func (r *ruleRuntime) dialDatagramForClient(ctx context.Context, queued *atomic.
 				}
 				r.releaseTarget(i)
 			}, trafficRecorder{target: r.targetTrafficCounter(i), egress: egressBytes}, nil
+		}
+		if r.onDialResult != nil {
+			r.onDialResult(r.targets[i], 0, err)
 		}
 		r.recordTargetFailure(i)
 		r.releaseTarget(i)

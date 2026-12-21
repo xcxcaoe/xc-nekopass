@@ -98,6 +98,7 @@ func runSession(parent context.Context, e *Engine, client pb.ControlClient, toke
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-e.wakeControl():
 		case <-time.After(time.Second):
 		}
 	}

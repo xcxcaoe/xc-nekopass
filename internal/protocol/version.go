@@ -1,7 +1,9 @@
 package protocol
 
 // CurrentVersion is the configuration capability version advertised by the agent.
-const CurrentVersion int32 = 38
+const CurrentVersion int32 = 39
+
+const TargetHealthVersion int32 = 39
 
 const QUICHopVersion int32 = 38
 

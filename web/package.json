@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "test": "node --experimental-strip-types --test ../tests/rule-transfer.test.mjs ../tests/user-resource-form.test.mjs ../tests/node-protocol-form.test.mjs ../tests/probe-chart.test.mjs ../tests/dashboard-chart.test.mjs ../tests/picomatch-security.test.cjs",
+    "test": "node --experimental-strip-types --test ../tests/rule-transfer.test.mjs ../tests/user-resource-form.test.mjs ../tests/node-protocol-form.test.mjs ../tests/probe-chart.test.mjs ../tests/dashboard-chart.test.mjs ../tests/target-health.test.mjs ../tests/picomatch-security.test.cjs",
     "build": "vue-tsc --noEmit && vite build"
   },
   "dependencies": {
