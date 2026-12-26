@@ -392,8 +392,8 @@ StateDirectory=$SERVICE
 StateDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=true
-AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW
+AmbientCapabilities=CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_NET_ADMIN
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
@@ -435,7 +435,7 @@ else
  install -d -m 755 /run/lock /var/log
  RUN_USER="$SERVICE"
  RUN_GROUP="$SERVICE"
- if command -v setcap >/dev/null 2>&1 && setcap 'cap_net_bind_service,cap_net_raw=+ep' "$BIN" >/dev/null 2>&1; then
+ if command -v setcap >/dev/null 2>&1 && setcap 'cap_net_bind_service,cap_net_raw,cap_net_admin=+ep' "$BIN" >/dev/null 2>&1; then
   chown -R "$SERVICE:$SERVICE" "$STATE_DIR"
   chown "root:$SERVICE" "$ENV_FILE"
   chmod 640 "$ENV_FILE"

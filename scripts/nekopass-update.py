@@ -293,7 +293,7 @@ def update(service, version):
             else:
                 os.replace(replacement, binary)
                 if not has_systemd() and shutil.which('setcap'):
-                    subprocess.run(['setcap', 'cap_net_bind_service,cap_net_raw=+ep', str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run(['setcap', 'cap_net_bind_service,cap_net_raw,cap_net_admin=+ep', str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 installed = True
             if not agent:
                 # Never perform fallible asset/helper copies before installing
@@ -315,7 +315,7 @@ def update(service, version):
                 service_stop(service, stdout=subprocess.DEVNULL)
                 shutil.copy2(backup, binary)
                 if not has_systemd() and shutil.which('setcap'):
-                    subprocess.run(['setcap', 'cap_net_bind_service,cap_net_raw=+ep', str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    subprocess.run(['setcap', 'cap_net_bind_service,cap_net_raw,cap_net_admin=+ep', str(binary)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 if active:
                     service_start(service)
             elif active and (installed and migration_succeeded or not migration_attempted and not pending.exists()):

@@ -6,7 +6,10 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -14,6 +17,43 @@ import (
 )
 
 const iptablesChainName = "NEKOPASS_AUTO"
+
+func findFirewallBin(name string) (string, bool) {
+	if p, err := exec.LookPath(name); err == nil {
+		return p, true
+	}
+	for _, dir := range []string{"/usr/sbin", "/sbin", "/usr/bin", "/bin"} {
+		candidate := filepath.Join(dir, name)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate, true
+		}
+	}
+	return "", false
+}
+
+func hasCapNetAdmin() bool {
+	data, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return true
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "CapEff:") {
+			hexStr := strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
+			if val, err := strconv.ParseUint(hexStr, 16, 64); err == nil {
+				// CAP_NET_ADMIN is capability bit 12 (0x1000).
+				return (val & (1 << 12)) != 0
+			}
+		}
+	}
+	return true
+}
+
+func missingFirewallPermMessage() string {
+	if !hasCapNetAdmin() {
+		return "服务缺少 CAP_NET_ADMIN 权限（存量节点请重新执行一次安装命令，或点击「授权命令」为服务补充最小网络管理权限）"
+	}
+	return "当前节点缺少宿主机防火墙内核权限（常见于无 NET_ADMIN 权限的受限容器），请参考规则详情手动放行"
+}
 
 func runCmd(ctx context.Context, stdin string, name string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
@@ -38,19 +78,52 @@ func isPermissionOrContainerErr(output string) bool {
 }
 
 func firewalldRunning(ctx context.Context) bool {
-	if _, err := exec.LookPath("firewall-cmd"); err != nil {
+	bin, ok := findFirewallBin("firewall-cmd")
+	if !ok {
 		return false
 	}
-	out, err := runCmd(ctx, "", "firewall-cmd", "--state")
+	out, err := runCmd(ctx, "", bin, "--state")
 	return err == nil && strings.Contains(strings.ToLower(out), "running")
 }
 
 func ufwActive(ctx context.Context) bool {
-	if _, err := exec.LookPath("ufw"); err != nil {
-		return false
+	if bin, ok := findFirewallBin("ufw"); ok {
+		out, err := runCmd(ctx, "", bin, "status")
+		if err == nil && strings.Contains(strings.ToLower(out), "status: active") {
+			return true
+		}
 	}
-	out, err := runCmd(ctx, "", "ufw", "status")
-	return err == nil && strings.Contains(strings.ToLower(out), "status: active")
+	if data, err := os.ReadFile("/etc/ufw/ufw.conf"); err == nil {
+		for _, line := range strings.Split(string(data), "\n") {
+			s := strings.TrimSpace(line)
+			if strings.HasPrefix(s, "ENABLED=") && strings.EqualFold(strings.Trim(strings.TrimPrefix(s, "ENABLED="), "\"' "), "yes") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func runIPTables(ctx context.Context, binPath string, args ...string) (string, error) {
+	withWait := append([]string{"-w", "3"}, args...)
+	out, err := runCmd(ctx, "", binPath, withWait...)
+	if err == nil {
+		return out, nil
+	}
+	low := strings.ToLower(out)
+	if strings.Contains(low, "xtables.lock") || strings.Contains(low, "lock file") {
+		// Non-root CAP_NET_ADMIN services running under ProtectSystem=strict cannot create /run/xtables.lock for iptables-legacy; retry with a private lock file in TmpDir or without -w.
+		cmd := exec.CommandContext(ctx, binPath, withWait...)
+		cmd.Env = append(os.Environ(), "XTABLES_LOCKFILE="+filepath.Join(os.TempDir(), "nekopass-xtables.lock"))
+		var buf bytes.Buffer
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+		if err2 := cmd.Run(); err2 == nil {
+			return strings.TrimSpace(buf.String()), nil
+		}
+		return runCmd(ctx, "", binPath, args...)
+	}
+	return out, err
 }
 
 func firewalldTokens(tcp, udp []portRange) map[string]bool {
@@ -73,6 +146,10 @@ func firewalldTokens(tcp, udp []portRange) map[string]bool {
 }
 
 func syncFirewalld(ctx context.Context, spec firewallSpec, prevManaged map[string]bool) (*pb.FirewallStatus, map[string]bool) {
+	bin, _ := findFirewallBin("firewall-cmd")
+	if bin == "" {
+		bin = "firewall-cmd"
+	}
 	now := time.Now().Unix()
 	wanted := map[string]bool{}
 	if spec.enabled {
@@ -83,7 +160,7 @@ func syncFirewalld(ctx context.Context, spec firewallSpec, prevManaged map[strin
 
 	for tok := range prevManaged {
 		if !wanted[tok] {
-			out, err := runCmd(ctx, "", "firewall-cmd", "--remove-port="+tok)
+			out, err := runCmd(ctx, "", bin, "--remove-port="+tok)
 			if err != nil && !strings.Contains(strings.ToLower(out), "not_enabled") {
 				errs = append(errs, tok+": "+out)
 			}
@@ -96,7 +173,7 @@ func syncFirewalld(ctx context.Context, spec firewallSpec, prevManaged map[strin
 			nextManaged[tok] = true
 			continue
 		}
-		out, err := runCmd(ctx, "", "firewall-cmd", "--add-port="+tok)
+		out, err := runCmd(ctx, "", bin, "--add-port="+tok)
 		if err != nil && !strings.Contains(strings.ToLower(out), "already_enabled") {
 			if isPermissionOrContainerErr(out) {
 				return &pb.FirewallStatus{
@@ -141,27 +218,28 @@ func syncFirewalld(ctx context.Context, spec firewallSpec, prevManaged map[strin
 }
 
 func syncIPTablesBin(ctx context.Context, bin string, spec firewallSpec) (bool, string) {
-	if _, err := exec.LookPath(bin); err != nil {
+	binPath, ok := findFirewallBin(bin)
+	if !ok {
 		return false, ""
 	}
 	if !spec.enabled {
 		// Cleanly detach our dedicated chain without touching any other host rules.
 		for i := 0; i < 4; i++ {
-			if _, err := runCmd(ctx, "", bin, "-w", "3", "-D", "INPUT", "-j", iptablesChainName); err != nil {
+			if _, err := runIPTables(ctx, binPath, "-D", "INPUT", "-j", iptablesChainName); err != nil {
 				break
 			}
 		}
-		_, _ = runCmd(ctx, "", bin, "-w", "3", "-F", iptablesChainName)
-		_, _ = runCmd(ctx, "", bin, "-w", "3", "-X", iptablesChainName)
+		_, _ = runIPTables(ctx, binPath, "-F", iptablesChainName)
+		_, _ = runIPTables(ctx, binPath, "-X", iptablesChainName)
 		return true, ""
 	}
 	// Ensure dedicated chain exists.
-	if out, err := runCmd(ctx, "", bin, "-w", "3", "-N", iptablesChainName); err != nil {
+	if out, err := runIPTables(ctx, binPath, "-N", iptablesChainName); err != nil {
 		if !strings.Contains(strings.ToLower(out), "chain already exists") {
 			return false, out
 		}
 	}
-	if out, err := runCmd(ctx, "", bin, "-w", "3", "-F", iptablesChainName); err != nil {
+	if out, err := runIPTables(ctx, binPath, "-F", iptablesChainName); err != nil {
 		return false, out
 	}
 	for _, r := range spec.tcp {
@@ -169,7 +247,7 @@ func syncIPTablesBin(ctx context.Context, bin string, spec firewallSpec) (bool, 
 		if r.start != r.end {
 			dport = fmt.Sprintf("%d:%d", r.start, r.end)
 		}
-		if out, err := runCmd(ctx, "", bin, "-w", "3", "-A", iptablesChainName, "-p", "tcp", "--dport", dport, "-j", "ACCEPT"); err != nil {
+		if out, err := runIPTables(ctx, binPath, "-A", iptablesChainName, "-p", "tcp", "--dport", dport, "-j", "ACCEPT"); err != nil {
 			return false, out
 		}
 	}
@@ -178,13 +256,13 @@ func syncIPTablesBin(ctx context.Context, bin string, spec firewallSpec) (bool, 
 		if r.start != r.end {
 			dport = fmt.Sprintf("%d:%d", r.start, r.end)
 		}
-		if out, err := runCmd(ctx, "", bin, "-w", "3", "-A", iptablesChainName, "-p", "udp", "--dport", dport, "-j", "ACCEPT"); err != nil {
+		if out, err := runIPTables(ctx, binPath, "-A", iptablesChainName, "-p", "udp", "--dport", dport, "-j", "ACCEPT"); err != nil {
 			return false, out
 		}
 	}
 	// Ensure INPUT jumps to NEKOPASS_AUTO at position 1 so ACCEPT takes precedence over UFW/INPUT DROP while non-matching packets return untouched.
-	if _, err := runCmd(ctx, "", bin, "-w", "3", "-C", "INPUT", "-j", iptablesChainName); err != nil {
-		if out, iErr := runCmd(ctx, "", bin, "-w", "3", "-I", "INPUT", "1", "-j", iptablesChainName); iErr != nil {
+	if _, err := runIPTables(ctx, binPath, "-C", "INPUT", "-j", iptablesChainName); err != nil {
+		if out, iErr := runIPTables(ctx, binPath, "-I", "INPUT", "1", "-j", iptablesChainName); iErr != nil {
 			return false, out
 		}
 	}
@@ -192,16 +270,17 @@ func syncIPTablesBin(ctx context.Context, bin string, spec firewallSpec) (bool, 
 }
 
 func syncNftables(ctx context.Context, spec firewallSpec) (bool, string) {
-	if _, err := exec.LookPath("nft"); err != nil {
+	binPath, ok := findFirewallBin("nft")
+	if !ok {
 		return false, ""
 	}
 	if !spec.enabled {
-		_, _ = runCmd(ctx, "", "nft", "delete", "table", "inet", "nekopass_auto")
+		_, _ = runCmd(ctx, "", binPath, "delete", "table", "inet", "nekopass_auto")
 		return true, ""
 	}
 	// Flush/recreate dedicated table atomically so host tables are never touched.
 	script := "add table inet nekopass_auto\nflush table inet nekopass_auto\n" + buildNftablesScript(spec.tcp, spec.udp)
-	if out, err := runCmd(ctx, script, "nft", "-f", "-"); err != nil {
+	if out, err := runCmd(ctx, script, binPath, "-f", "-"); err != nil {
 		return false, out
 	}
 	return true, ""
@@ -216,10 +295,7 @@ func applyHostFirewall(ctx context.Context, spec firewallSpec, prevManaged map[s
 	}
 
 	// 2. Prefer iptables/ip6tables dedicated INPUT chain when available (works natively with both UFW and raw iptables/iptables-nft).
-	hasIPTables := false
-	if _, err := exec.LookPath("iptables"); err == nil {
-		hasIPTables = true
-	}
+	_, hasIPTables := findFirewallBin("iptables")
 	isUFW := ufwActive(ctx)
 	if hasIPTables {
 		ok4, err4 := syncIPTablesBin(ctx, "iptables", spec)
@@ -254,7 +330,7 @@ func applyHostFirewall(ctx context.Context, spec firewallSpec, prevManaged map[s
 					Enabled:    spec.enabled,
 					Backend:    "unsupported",
 					State:      "unsupported",
-					Error:      "当前节点缺少宿主机防火墙内核权限（常见于无 NET_ADMIN 权限的 LXC 容器），请参考规则详情手动放行",
+					Error:      missingFirewallPermMessage(),
 					SyncedUnix: now,
 				}, map[string]bool{}
 			}
@@ -291,7 +367,7 @@ func applyHostFirewall(ctx context.Context, spec firewallSpec, prevManaged map[s
 	}
 
 	// 3. Fallback to pure nftables when iptables binary is absent (e.g. minimal Alpine/Debian).
-	if _, err := exec.LookPath("nft"); err == nil {
+	if _, ok := findFirewallBin("nft"); ok {
 		okNft, errNft := syncNftables(ctx, spec)
 		if okNft {
 			state := "synced"
@@ -311,7 +387,7 @@ func applyHostFirewall(ctx context.Context, spec firewallSpec, prevManaged map[s
 				Enabled:    spec.enabled,
 				Backend:    "unsupported",
 				State:      "unsupported",
-				Error:      "当前节点缺少 nftables 内核权限（如受限容器），请手动放行端口",
+				Error:      missingFirewallPermMessage(),
 				SyncedUnix: now,
 			}, map[string]bool{}
 		}
