@@ -302,11 +302,12 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 		return nil, e
 	}
 	var interfaces []byte
-	var denyTCPIngress, denyUDPIngress bool
-	e = tx.QueryRow(ctx, `SELECT id,enabled,listen_host,port_min,port_max,max_connections,dial_timeout_seconds,idle_timeout_seconds,probe_interval_seconds,disk_path,network_interfaces,tunnel_exit_enabled,tunnel_listen_host,tunnel_listen_port,tunnel_protocol,deny_tcp_ingress,deny_udp_ingress_creation FROM nodes WHERE id=$1`, nodeID).Scan(&out.Node.NodeId, &out.Node.Enabled, &out.Node.ListenHost, &out.Node.PortMin, &out.Node.PortMax, &out.Node.MaxConnections, &out.Node.DialTimeoutSeconds, &out.Node.IdleTimeoutSeconds, &out.Node.ProbeIntervalSeconds, &out.Node.DiskPath, &interfaces, &out.Node.TunnelExitEnabled, &out.Node.TunnelListenHost, &out.Node.TunnelListenPort, &out.Node.TunnelProtocol, &denyTCPIngress, &denyUDPIngress)
+	var denyTCPIngress, denyUDPIngress, autoFirewall bool
+	e = tx.QueryRow(ctx, `SELECT id,enabled,listen_host,port_min,port_max,max_connections,dial_timeout_seconds,idle_timeout_seconds,probe_interval_seconds,disk_path,network_interfaces,tunnel_exit_enabled,tunnel_listen_host,tunnel_listen_port,tunnel_protocol,deny_tcp_ingress,deny_udp_ingress_creation,(auto_firewall OR EXISTS(SELECT 1 FROM node_group_members gm JOIN node_groups gg ON gg.id=gm.group_id WHERE gm.node_id=nodes.id AND gm.role<>'disabled' AND gg.enabled AND gg.auto_firewall)) FROM nodes WHERE id=$1`, nodeID).Scan(&out.Node.NodeId, &out.Node.Enabled, &out.Node.ListenHost, &out.Node.PortMin, &out.Node.PortMax, &out.Node.MaxConnections, &out.Node.DialTimeoutSeconds, &out.Node.IdleTimeoutSeconds, &out.Node.ProbeIntervalSeconds, &out.Node.DiskPath, &interfaces, &out.Node.TunnelExitEnabled, &out.Node.TunnelListenHost, &out.Node.TunnelListenPort, &out.Node.TunnelProtocol, &denyTCPIngress, &denyUDPIngress, &autoFirewall)
 	if e != nil {
 		return nil, e
 	}
+	out.Node.AutoFirewall = autoFirewall
 	if e = json.Unmarshal(interfaces, &out.Node.NetworkInterfaces); e != nil {
 		return nil, e
 	}
@@ -442,7 +443,8 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 		}
 		rows, e = tx.Query(ctx, `
 			SELECT r.id,src.node_id,r.targets,r.user_id,u.quota_epoch,COALESCE(extract(epoch FROM LEAST(u.expires_at,CASE WHEN u.subscription_managed THEN u.next_reset_at ELSE NULL END))::bigint,0),r.protocol,
-				(r.tls_inbound_id IS NOT NULL OR (r.ingress_group_id IS NOT NULL AND r.listen_port=0 AND jsonb_array_length(r.sni_names)>0))
+				(r.tls_inbound_id IS NOT NULL OR (r.ingress_group_id IS NOT NULL AND r.listen_port=0 AND jsonb_array_length(r.sni_names)>0)),
+				COALESCE(r.sni_names->>0,'')
 			FROM rules r
 			JOIN user_entitlements u ON u.id=r.user_id
 			JOIN rule_outbound_routes outbound ON outbound.rule_id=r.id AND outbound.egress_node_id=$1
@@ -465,7 +467,7 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 		for rows.Next() {
 			v := &pb.EgressRule{}
 			var targets []byte
-			if e = rows.Scan(&v.RuleId, &v.IngressNodeId, &targets, &v.UserId, &v.QuotaEpoch, &v.ExpiresUnix, &v.Protocol, &v.SharedSni); e != nil {
+			if e = rows.Scan(&v.RuleId, &v.IngressNodeId, &targets, &v.UserId, &v.QuotaEpoch, &v.ExpiresUnix, &v.Protocol, &v.SharedSni, &v.Sni); e != nil {
 				rows.Close()
 				return nil, e
 			}
@@ -602,6 +604,9 @@ func (s *StreamServer) exchangeWithCredential(ctx context.Context, conn interfac
 	if e = acceptRuleTargetHealth(ctx, tx, nodeID, r); e != nil {
 		return nil, e
 	}
+	if e = acceptFirewallStatus(ctx, tx, nodeID, r.FirewallStatus); e != nil {
+		return nil, e
+	}
 	if e = updateControl(ctx, tx, nodeID, r, out); e != nil {
 		return nil, e
 	}
@@ -624,4 +629,23 @@ func truncate(s string, n int) string {
 		return s[:n]
 	}
 	return s
+}
+
+func acceptFirewallStatus(ctx context.Context, tx pgx.Tx, nodeID int64, st *pb.FirewallStatus) error {
+	if st == nil {
+		return nil
+	}
+	payload, err := json.Marshal(map[string]any{
+		"enabled":       st.Enabled,
+		"backend":       truncate(strings.TrimSpace(st.Backend), 32),
+		"state":         truncate(strings.TrimSpace(st.State), 32),
+		"ports_summary": truncate(strings.TrimSpace(st.PortsSummary), 240),
+		"error":         truncate(strings.TrimSpace(st.Error), 320),
+		"synced_unix":   st.SyncedUnix,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, "UPDATE nodes SET firewall_status=$2 WHERE id=$1", nodeID, payload)
+	return err
 }

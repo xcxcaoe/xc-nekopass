@@ -147,6 +147,9 @@ a { color: inherit; text-decoration: none; }
 .firewall-cmd-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .firewall-cmd-code { display: block; padding: 6px 8px; border-radius: 7px; background: var(--surface); border: 1px solid var(--el-border-color); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; overflow-x: auto; white-space: pre-wrap; word-break: break-all; }
 .firewall-advisory { margin-top: 8px; color: var(--el-text-color-regular); font-size: 11.5px; }
+.cert-warn-pill { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; font-size: 11px; line-height: 1.5; font-weight: 500; color: #9a5b0c; background: #fff4e0; border: 1px solid #f0c994; white-space: nowrap; }
+.hardening-card { margin-top: 10px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--el-border-color); background: var(--el-fill-color-light); font-size: 12px; line-height: 1.55; }
+.hardening-card-title { font-weight: 600; margin-bottom: 6px; }
 .rules-pagination { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; padding-top: 22px; font-size: 12px; }
 .rule-dock { position: fixed; right: 21px; bottom: 32px; z-index: 10; display: flex; flex-direction: column; padding: 6px 3px; background: var(--surface); border: 1px solid var(--border); box-shadow: 0 3px 18px #00000012; border-radius: 9px; }
 .rule-dock button { display: flex; align-items: center; flex-direction: column; justify-content: center; gap: 3px; background: transparent; border: 0; color: inherit; border-radius: 5px; padding: 5px; font-size: 11px; }
@@ -212,7 +215,7 @@ a { color: inherit; text-decoration: none; }
 .icon-button { border-radius: 11px; }
 .account-button { border-radius: 11px; border-color: var(--el-border-color); }
 .account-divider { border-color: var(--el-border-color); }
-.login-card { width: 400px; padding: 34px; border-radius: 25px; }
+.login-card { width: min(400px, 100%); box-sizing: border-box; padding: 34px; border-radius: 25px; }
 .login-card h1 { letter-spacing: -.8px; }
 .login-card .el-input__wrapper, .login-card .el-button { min-height: 40px; }
 .dark .surface { box-shadow: 0 8px 30px #02071120; }
@@ -241,6 +244,8 @@ a { color: inherit; text-decoration: none; }
 .dark .target-health-card.has-error { border-color: #6b2d3c; background: #26141b; }
 .dark .firewall-card { border-color: #694b21; background: #261d12; }
 .dark .firewall-card-title { color: #f3c278; }
+.dark .cert-warn-pill { color: #f3c278; background: #332512; border-color: #694b21; }
+.dark .hardening-card { border-color: #304967; background: #132238; }
 .dark .success { color: #7bd1b9; }
 .dark .el-dialog, .dark .el-message-box { background: #142238; }
 .dark .el-dialog__title { color: #dbeaff; }

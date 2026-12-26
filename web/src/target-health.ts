@@ -4,9 +4,91 @@ export type TargetHealthItem = {
   error_code: string
   error_message: string
   latency_ms: number
+  tls_warning?: string
+  tls_cert_subject?: string
   checked_at?: string
   node_id?: number
   node_name?: string
+}
+
+export function tlsWarningLabel(code?: string): string {
+  switch (code) {
+    case 'self_signed_mismatch': return '自签且域名错配'
+    case 'self_signed': return '自签名证书'
+    case 'hostname_mismatch': return '证书域名错配'
+    case 'expired': return '证书已过期'
+    case 'untrusted_ca': return '非受信任 CA'
+    default: return ''
+  }
+}
+
+export function tlsWarningAdvice(item: TargetHealthItem): string {
+  if (!item.tls_warning) return ''
+  const subj = item.tls_cert_subject ? `（对端证书：${item.tls_cert_subject}）` : ''
+  switch (item.tls_warning) {
+    case 'self_signed_mismatch':
+      return `检测到落地机返回自签名且与伪装 SNI 不匹配的证书${subj}。此类 TLS 特征极易被线路识别并触发单端口封锁，建议将落地机升级为标准受信任证书或 Reality，或在两跳中转中启用全随机加密隧道。`
+    case 'self_signed':
+      return `检测到落地机使用自签名证书${subj}，建议使用公共受信任 CA 证书或 Reality 以消除异常握手特征。`
+    case 'hostname_mismatch':
+      return `检测到落地机证书域名与规则 SNI 不一致${subj}，建议保持证书主体与 SNI 一致或升级为 Reality。`
+    case 'expired':
+      return `检测到落地机 TLS 证书已过期${subj}，请及时续签证书。`
+    case 'untrusted_ca':
+      return `检测到落地机证书链不受系统默认根证书信任${subj}，建议改用受信任 CA 证书或 Reality。`
+    default:
+      return ''
+  }
+}
+
+export function buildHysteriaClientSummary(opts: {
+  server: string
+  port: number
+  hopPorts?: string
+  sni?: string
+  obfsMode?: string
+  obfsKey?: string
+}): string {
+  const lines = [
+    `server: ${opts.server}`,
+    `port: ${opts.port}`
+  ]
+  if (opts.hopPorts) {
+    lines.push(`ports: ${opts.port},${opts.hopPorts}`)
+    lines.push(`hop-interval: 30`)
+  }
+  if (opts.sni) {
+    lines.push(`sni: ${opts.sni}`)
+  }
+  if (opts.obfsMode && opts.obfsMode !== 'off' && opts.obfsKey) {
+    lines.push(`obfs: salamander`)
+    lines.push(`obfs-password: ${opts.obfsKey}`)
+  }
+  return lines.join('\n')
+}
+
+export function randomSecureKey(length = 28): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789'
+  const bytes = new Uint8Array(length)
+  if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes)
+  } else {
+    for (let i = 0; i < length; i++) bytes[i] = Math.floor(Math.random() * 256)
+  }
+  let out = ''
+  for (let i = 0; i < length; i++) out += alphabet[bytes[i] % alphabet.length]
+  return out
+}
+
+export function randomHighPort(): number {
+  const min = 20000
+  const max = 59999
+  if (typeof globalThis.crypto !== 'undefined' && globalThis.crypto.getRandomValues) {
+    const arr = new Uint32Array(1)
+    globalThis.crypto.getRandomValues(arr)
+    return min + (arr[0] % (max - min + 1))
+  }
+  return min + Math.floor(Math.random() * (max - min + 1))
 }
 
 export type TargetCheckResult = {

@@ -1,8 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"net"
 	"net/netip"
@@ -32,6 +35,7 @@ type targetRuleSpec struct {
 	ruleID    int64
 	protocol  string
 	sharedSNI bool
+	sni       string
 	targets   []string
 }
 
@@ -139,7 +143,7 @@ func (m *targetHealthMonitor) updateRules(specs map[int64]*targetRuleSpec) {
 	}
 	for id, spec := range specs {
 		old := m.rules[id]
-		if old == nil || old.protocol != spec.protocol || old.sharedSNI != spec.sharedSNI || !slices.Equal(old.targets, spec.targets) {
+		if old == nil || old.protocol != spec.protocol || old.sharedSNI != spec.sharedSNI || old.sni != spec.sni || !slices.Equal(old.targets, spec.targets) {
 			needProbe = true
 		}
 		m.rules[id] = spec
@@ -201,7 +205,7 @@ func (m *targetHealthMonitor) enqueueChecks(checks []*pb.TargetCheckRequest) {
 				inner.Add(1)
 				go func(i int, tgt string) {
 					defer inner.Done()
-					results[i] = m.runProbe(m.ctx, r.Protocol, r.SharedSni, tgt)
+					results[i] = m.runProbe(m.ctx, r.Protocol, r.SharedSni, r.Sni, tgt)
 				}(idx, target)
 			}
 			inner.Wait()
@@ -358,6 +362,7 @@ func (m *targetHealthMonitor) probeAll() {
 	type probeKey struct {
 		protocol  string
 		sharedSNI bool
+		sni       string
 		target    string
 	}
 	m.mu.Lock()
@@ -367,6 +372,7 @@ func (m *targetHealthMonitor) probeAll() {
 			ruleID:    s.ruleID,
 			protocol:  s.protocol,
 			sharedSNI: s.sharedSNI,
+			sni:       s.sni,
 			targets:   append([]string(nil), s.targets...),
 		}
 		specs = append(specs, cp)
@@ -379,7 +385,7 @@ func (m *targetHealthMonitor) probeAll() {
 	keys := make([]probeKey, 0)
 	for _, s := range specs {
 		for _, tgt := range s.targets {
-			k := probeKey{protocol: s.protocol, sharedSNI: s.sharedSNI, target: tgt}
+			k := probeKey{protocol: s.protocol, sharedSNI: s.sharedSNI, sni: s.sni, target: tgt}
 			if _, ok := unique[k]; !ok {
 				unique[k] = nil
 				keys = append(keys, k)
@@ -395,7 +401,7 @@ func (m *targetHealthMonitor) probeAll() {
 		wg.Add(1)
 		go func(key probeKey) {
 			defer wg.Done()
-			h := m.runProbe(m.ctx, key.protocol, key.sharedSNI, key.target)
+			h := m.runProbe(m.ctx, key.protocol, key.sharedSNI, key.sni, key.target)
 			resMu.Lock()
 			unique[key] = h
 			resMu.Unlock()
@@ -419,12 +425,12 @@ func (m *targetHealthMonitor) probeAll() {
 			if !slices.Contains(currentSpec.targets, tgt) {
 				continue
 			}
-			h := unique[probeKey{protocol: s.protocol, sharedSNI: s.sharedSNI, target: tgt}]
+			h := unique[probeKey{protocol: s.protocol, sharedSNI: s.sharedSNI, sni: s.sni, target: tgt}]
 			if h == nil {
 				continue
 			}
 			prev := m.results[s.ruleID][tgt]
-			if prev == nil || prev.Status != h.Status || prev.ErrorCode != h.ErrorCode || prev.LatencyMs != h.LatencyMs {
+			if prev == nil || prev.Status != h.Status || prev.ErrorCode != h.ErrorCode || prev.LatencyMs != h.LatencyMs || prev.TlsWarning != h.TlsWarning {
 				changed = true
 			}
 			m.results[s.ruleID][tgt] = proto.Clone(h).(*pb.TargetHealth)
@@ -436,7 +442,7 @@ func (m *targetHealthMonitor) probeAll() {
 	m.mu.Unlock()
 }
 
-func (m *targetHealthMonitor) runProbe(ctx context.Context, protocol string, sharedSNI bool, target string) *pb.TargetHealth {
+func (m *targetHealthMonitor) runProbe(ctx context.Context, protocol string, sharedSNI bool, sni string, target string) *pb.TargetHealth {
 	select {
 	case m.sem <- struct{}{}:
 		defer func() { <-m.sem }()
@@ -446,10 +452,14 @@ func (m *targetHealthMonitor) runProbe(ctx context.Context, protocol string, sha
 	if m.probeFn != nil {
 		return m.probeFn(ctx, protocol, sharedSNI, target)
 	}
-	return m.engine.probeTarget(ctx, protocol, sharedSNI, target, m.probeTimeout)
+	return m.engine.probeTargetWithSNI(ctx, protocol, sharedSNI, sni, target, m.probeTimeout)
 }
 
 func (e *Engine) probeTarget(ctx context.Context, protocol string, sharedSNI bool, target string, timeout time.Duration) *pb.TargetHealth {
+	return e.probeTargetWithSNI(ctx, protocol, sharedSNI, "", target, timeout)
+}
+
+func (e *Engine) probeTargetWithSNI(ctx context.Context, protocol string, sharedSNI bool, sni string, target string, timeout time.Duration) *pb.TargetHealth {
 	now := time.Now().Unix()
 	if protocol == "" {
 		protocol = "tcp"
@@ -475,7 +485,13 @@ func (e *Engine) probeTarget(ctx context.Context, protocol string, sharedSNI boo
 	if ip, parseErr := netip.ParseAddr(host); parseErr == nil {
 		addrs = []netip.Addr{ip.Unmap()}
 	} else {
-		resolved, lookupErr := net.DefaultResolver.LookupNetIP(probeCtx, "ip", host)
+		var resolved []netip.Addr
+		var lookupErr error
+		if e.dnsCache != nil {
+			resolved, lookupErr = e.dnsCache.Resolve(probeCtx, host, false)
+		} else {
+			resolved, lookupErr = net.DefaultResolver.LookupNetIP(probeCtx, "ip", host)
+		}
 		if lookupErr != nil || len(resolved) == 0 {
 			return &pb.TargetHealth{
 				Target:       target,
@@ -515,7 +531,7 @@ func (e *Engine) probeTarget(ctx context.Context, protocol string, sharedSNI boo
 	if protocol == "udp" {
 		return e.probeUDPTarget(probeCtx, target, allowed, portStr, sharedSNI)
 	}
-	return e.probeTCPTarget(probeCtx, target, allowed, portStr)
+	return e.probeTCPTarget(probeCtx, target, allowed, portStr, sharedSNI, sni)
 }
 
 func attemptContext(ctx context.Context, remainingAddrs int) (context.Context, context.CancelFunc) {
@@ -537,7 +553,64 @@ func attemptContext(ctx context.Context, remainingAddrs int) (context.Context, c
 	return context.WithTimeout(ctx, slice)
 }
 
-func (e *Engine) probeTCPTarget(ctx context.Context, target string, addrs []netip.Addr, portStr string) *pb.TargetHealth {
+func inspectOriginTLSCert(ctx context.Context, conn net.Conn, sni string) (warning string, subject string) {
+	if conn == nil || sni == "" {
+		return "", ""
+	}
+	hCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	tc := tls.Client(conn, &tls.Config{
+		ServerName:         sni,
+		InsecureSkipVerify: true,
+		MinVersion:         tls.VersionTLS12,
+	})
+	if err := tc.HandshakeContext(hCtx); err != nil {
+		return "", ""
+	}
+	certs := tc.ConnectionState().PeerCertificates
+	if len(certs) == 0 {
+		return "", ""
+	}
+	leaf := certs[0]
+	subject = strings.TrimSpace(leaf.Subject.CommonName)
+	if subject == "" && len(leaf.DNSNames) > 0 {
+		subject = leaf.DNSNames[0]
+	}
+	if len(subject) > 120 {
+		subject = subject[:120]
+	}
+
+	now := time.Now()
+	if now.After(leaf.NotAfter) || now.Before(leaf.NotBefore) {
+		return "expired", subject
+	}
+	inters := x509.NewCertPool()
+	for _, c := range certs[1:] {
+		inters.AddCert(c)
+	}
+	_, verifyErr := leaf.Verify(x509.VerifyOptions{
+		DNSName:       sni,
+		Intermediates: inters,
+		CurrentTime:   now,
+	})
+	if verifyErr == nil {
+		return "", subject
+	}
+	selfSigned := bytes.Equal(leaf.RawIssuer, leaf.RawSubject)
+	hostErr := leaf.VerifyHostname(sni)
+	switch {
+	case selfSigned && hostErr != nil:
+		return "self_signed_mismatch", subject
+	case selfSigned:
+		return "self_signed", subject
+	case hostErr != nil:
+		return "hostname_mismatch", subject
+	default:
+		return "untrusted_ca", subject
+	}
+}
+
+func (e *Engine) probeTCPTarget(ctx context.Context, target string, addrs []netip.Addr, portStr string, sharedSNI bool, sni string) *pb.TargetHealth {
 	var bestErr error
 	for idx, addr := range addrs {
 		if ctx.Err() != nil {
@@ -548,17 +621,23 @@ func (e *Engine) probeTCPTarget(ctx context.Context, target string, addrs []neti
 		conn, err := e.dialTarget(attemptCtx, "tcp", net.JoinHostPort(addr.String(), portStr))
 		cancelAttempt()
 		if err == nil {
-			_ = conn.Close()
 			ms := int32(time.Since(start).Milliseconds())
 			if ms < 1 {
 				ms = 1
 			}
+			var tlsWarn, certSubj string
+			if sharedSNI && sni != "" {
+				tlsWarn, certSubj = inspectOriginTLSCert(ctx, conn, sni)
+			}
+			_ = conn.Close()
 			return &pb.TargetHealth{
-				Target:      target,
-				Status:      "ok",
-				ErrorCode:   "ok",
-				LatencyMs:   ms,
-				CheckedUnix: time.Now().Unix(),
+				Target:         target,
+				Status:         "ok",
+				ErrorCode:      "ok",
+				LatencyMs:      ms,
+				CheckedUnix:    time.Now().Unix(),
+				TlsWarning:     tlsWarn,
+				TlsCertSubject: certSubj,
 			}
 		}
 		if bestErr == nil || isPortRefusedError(err) {
@@ -777,10 +856,15 @@ func (e *Engine) collectTargetRuleSpecsLocked(c *pb.ControlMessage) map[int64]*t
 		if protoName == "" {
 			protoName = "tcp"
 		}
+		sni := ""
+		if len(r.SniNames) > 0 {
+			sni = r.SniNames[0]
+		}
 		specs[r.Id] = &targetRuleSpec{
 			ruleID:    r.Id,
 			protocol:  protoName,
 			sharedSNI: r.TlsInboundId != 0 || len(r.SniNames) > 0,
+			sni:       sni,
 			targets:   targets,
 		}
 	}
@@ -804,6 +888,7 @@ func (e *Engine) collectTargetRuleSpecsLocked(c *pb.ControlMessage) map[int64]*t
 				ruleID:    er.RuleId,
 				protocol:  protoName,
 				sharedSNI: er.SharedSni,
+				sni:       er.Sni,
 				targets:   append([]string(nil), er.Targets...),
 			}
 		}

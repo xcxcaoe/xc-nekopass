@@ -286,7 +286,7 @@ func (s *Server) tlsInboundPolicy(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) tlsInboundChoices(w http.ResponseWriter, r *http.Request) {
 	u := ruleActor(r)
-	rows, err := s.Pool.Query(r.Context(), `SELECT t.id,t.node_id,t.port,COALESCE(t.config->>'quic_hop_ports','') AS quic_hop_ports,t.config->>'name' name,t.config->'allowed_sni' allowed_sni FROM node_tls_inbounds t JOIN user_nodes un ON un.node_id=t.node_id AND un.user_id=$1 JOIN nodes n ON n.id=t.node_id WHERE n.ingress_enabled AND t.config->>'enabled'='true' ORDER BY t.id`, u.ID)
+	rows, err := s.Pool.Query(r.Context(), `SELECT t.id,t.node_id,t.port,COALESCE(t.config->>'quic_hop_ports','') AS quic_hop_ports,COALESCE(t.config->>'quic_obfs_mode','off') AS quic_obfs_mode,COALESCE(t.config->>'quic_obfs_key','') AS quic_obfs_key,t.config->>'name' name,t.config->'allowed_sni' allowed_sni FROM node_tls_inbounds t JOIN user_nodes un ON un.node_id=t.node_id AND un.user_id=$1 JOIN nodes n ON n.id=t.node_id WHERE n.ingress_enabled AND t.config->>'enabled'='true' ORDER BY t.id`, u.ID)
 	if err != nil {
 		s.dbError(w, err)
 		return
@@ -321,7 +321,23 @@ func appendTLSInboundControl(ctx context.Context, tx pgx.Tx, node int64, out *pb
 		COALESCE((SELECT g.ingress_quic_hop_ports FROM node_groups g
 		 JOIN node_group_members m ON m.group_id=g.id AND m.node_id=t.node_id AND m.role<>'disabled'
 		 WHERE g.enabled AND g.ingress_tls_port=t.port AND g.ingress_quic_hop_ports<>''
-		 ORDER BY g.id LIMIT 1),'')
+		 ORDER BY g.id LIMIT 1),''),
+		COALESCE((SELECT g.quic_obfs_mode FROM node_groups g
+		 JOIN node_group_members m ON m.group_id=g.id AND m.node_id=t.node_id AND m.role<>'disabled'
+		 WHERE g.enabled AND g.ingress_tls_port=t.port AND g.quic_obfs_mode<>'off'
+		 ORDER BY g.id LIMIT 1),'off'),
+		COALESCE((SELECT g.quic_obfs_key FROM node_groups g
+		 JOIN node_group_members m ON m.group_id=g.id AND m.node_id=t.node_id AND m.role<>'disabled'
+		 WHERE g.enabled AND g.ingress_tls_port=t.port AND g.quic_obfs_mode<>'off'
+		 ORDER BY g.id LIMIT 1),''),
+		COALESCE((SELECT g.probe_ban_threshold FROM node_groups g
+		 JOIN node_group_members m ON m.group_id=g.id AND m.node_id=t.node_id AND m.role<>'disabled'
+		 WHERE g.enabled AND g.ingress_tls_port=t.port AND g.probe_ban_threshold>0
+		 ORDER BY g.id LIMIT 1),0),
+		COALESCE((SELECT g.probe_ban_seconds FROM node_groups g
+		 JOIN node_group_members m ON m.group_id=g.id AND m.node_id=t.node_id AND m.role<>'disabled'
+		 WHERE g.enabled AND g.ingress_tls_port=t.port AND g.probe_ban_threshold>0
+		 ORDER BY g.id LIMIT 1),600)
 		FROM node_tls_inbounds t WHERE t.node_id=$1 ORDER BY t.id`, node)
 	if err != nil {
 		return err
@@ -331,8 +347,9 @@ func appendTLSInboundControl(ctx context.Context, tx pgx.Tx, node int64, out *pb
 		var id, defaultRule, groupDefaultRule int64
 		var groupAllowEmpty bool
 		var raw, groupAllowedRaw []byte
-		var groupHopPorts string
-		if err = rows.Scan(&id, &raw, &defaultRule, &groupDefaultRule, &groupAllowEmpty, &groupAllowedRaw, &groupHopPorts); err != nil {
+		var groupHopPorts, groupObfsMode, groupObfsKey string
+		var groupBanThreshold, groupBanSeconds int
+		if err = rows.Scan(&id, &raw, &defaultRule, &groupDefaultRule, &groupAllowEmpty, &groupAllowedRaw, &groupHopPorts, &groupObfsMode, &groupObfsKey, &groupBanThreshold, &groupBanSeconds); err != nil {
 			return err
 		}
 		cfg := tlsinbound.DefaultConfig()
@@ -362,7 +379,35 @@ func appendTLSInboundControl(ctx context.Context, tx pgx.Tx, node int64, out *pb
 				hopPorts = norm
 			}
 		}
-		out.Node.TlsInbounds = append(out.Node.TlsInbounds, &pb.SharedTLSInbound{Id: id, Port: int32(cfg.Port), Enabled: cfg.Enabled, AllowedSni: allowedSNI, RejectEmptySni: rejectEmpty, DefaultRuleId: defaultRule, ProxyAccept: cfg.ProxyAccept, MaxHandshakes: int32(cfg.MaxHandshakes), HandshakeTimeoutSeconds: int32(cfg.HandshakeTimeoutSeconds), Passthrough: true, QuicHopPorts: hopPorts})
+		obfsMode := cfg.QUICObfsMode
+		obfsKey := cfg.QUICObfsKey
+		if (obfsMode == "" || obfsMode == "off") && groupObfsMode != "" && groupObfsMode != "off" && len(groupObfsKey) >= 4 {
+			obfsMode = groupObfsMode
+			obfsKey = groupObfsKey
+		}
+		banThreshold := cfg.ProbeBanThreshold
+		banSeconds := cfg.ProbeBanSeconds
+		if banThreshold == 0 && groupBanThreshold > 0 {
+			banThreshold = groupBanThreshold
+			banSeconds = groupBanSeconds
+		}
+		out.Node.TlsInbounds = append(out.Node.TlsInbounds, &pb.SharedTLSInbound{
+			Id:                      id,
+			Port:                    int32(cfg.Port),
+			Enabled:                 cfg.Enabled,
+			AllowedSni:              allowedSNI,
+			RejectEmptySni:          rejectEmpty,
+			DefaultRuleId:           defaultRule,
+			ProxyAccept:             cfg.ProxyAccept,
+			MaxHandshakes:           int32(cfg.MaxHandshakes),
+			HandshakeTimeoutSeconds: int32(cfg.HandshakeTimeoutSeconds),
+			Passthrough:             true,
+			QuicHopPorts:            hopPorts,
+			QuicObfsMode:            obfsMode,
+			QuicObfsKey:             obfsKey,
+			ProbeBanThreshold:       int32(banThreshold),
+			ProbeBanSeconds:         int32(banSeconds),
+		})
 	}
 	return rows.Err()
 }

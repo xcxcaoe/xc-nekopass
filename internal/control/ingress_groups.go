@@ -21,7 +21,7 @@ import (
 
 func (s *Server) ruleIngressGroups(w http.ResponseWriter, r *http.Request) {
 	u := ruleActor(r)
-	rows, err := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.ingress_protocol_mode,g.default_rule_balance,
+	rows, err := s.Pool.Query(r.Context(), `SELECT g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.auto_firewall,g.quic_obfs_mode,g.quic_obfs_key,g.ingress_protocol_mode,g.default_rule_balance,
  COALESCE(g.ingress_protocol_mode='udp_only' OR BOOL_OR(n.deny_tcp_ingress),false) AS deny_tcp_ingress,
  COALESCE(g.ingress_protocol_mode='tcp_only' OR BOOL_OR(n.deny_udp_ingress_creation),false) AS deny_udp_ingress_creation,
  COALESCE(BOOL_AND(n.allow_direct),false) AS allow_direct,
@@ -36,9 +36,49 @@ func (s *Server) ruleIngressGroups(w http.ResponseWriter, r *http.Request) {
  JOIN user_nodes un ON un.node_id=m.node_id AND un.user_id=$1
  JOIN nodes n ON n.id=m.node_id AND n.enabled AND n.ingress_enabled
  WHERE g.enabled
- GROUP BY g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.ingress_protocol_mode,g.default_rule_balance,g.sort_order
+ GROUP BY g.id,g.name,g.public_address,g.ingress_tls_port,g.ingress_quic_hop_ports,g.auto_firewall,g.quic_obfs_mode,g.quic_obfs_key,g.ingress_protocol_mode,g.default_rule_balance,g.sort_order
  ORDER BY g.sort_order,g.id`, u.ID)
 	s.sendRows(w, rows, err)
+}
+
+// syncNodesIngressProtocolModeFromGroups computes the effective TCP/UDP ingress
+// permissions for nodes belonging to one or more enabled ingress/hybrid groups
+// as the UNION of protocols allowed across all their groups, so assigning a node
+// to both a 'both' group and a 'udp_only' group never silently disables TCP.
+func syncNodesIngressProtocolModeFromGroups(ctx context.Context, tx pgx.Tx, nodeIDs []int64) error {
+	if len(nodeIDs) == 0 {
+		return nil
+	}
+	seen := make(map[int64]bool, len(nodeIDs))
+	unique := make([]int64, 0, len(nodeIDs))
+	for _, id := range nodeIDs {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
+		}
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `
+		UPDATE nodes n
+		SET
+			deny_tcp_ingress = NOT agg.allow_tcp,
+			deny_udp_ingress_creation = NOT agg.allow_udp
+		FROM (
+			SELECT m.node_id,
+				BOOL_OR(g.ingress_protocol_mode IN ('both', 'tcp_only')) AS allow_tcp,
+				BOOL_OR(g.ingress_protocol_mode IN ('both', 'udp_only')) AS allow_udp
+			FROM node_group_members m
+			JOIN node_groups g ON g.id = m.group_id
+			WHERE m.node_id = ANY($1::bigint[])
+				AND m.role <> 'disabled'
+				AND g.enabled
+				AND g.group_kind IN ('ingress', 'hybrid')
+			GROUP BY m.node_id
+		) agg
+		WHERE n.id = agg.node_id AND n.ingress_enabled`, unique)
+	return err
 }
 
 func groupInstallCommand(v SystemSettings, ticket string) string {
@@ -166,13 +206,13 @@ func (s *Server) redeemGroupInstall(ctx context.Context, tx pgx.Tx, r *http.Requ
 			if _, e = tx.Exec(ctx, "UPDATE nodes SET enabled=true,ingress_enabled=true,tls_inbound_only=(tls_inbound_only OR $2) WHERE id=$1", existingID, tlsPort > 0 && groupTLSOnly); e != nil {
 				return nil, 500, "", e
 			}
-			if syncGroupMode {
-				if _, e = tx.Exec(ctx, "UPDATE nodes SET deny_tcp_ingress=$2,deny_udp_ingress_creation=$3 WHERE id=$1", existingID, groupDenyTCP, groupDenyUDP); e != nil {
-					return nil, 500, "", e
-				}
-			}
 			if _, e = tx.Exec(ctx, `INSERT INTO node_group_members(group_id,node_id,weight,role) VALUES($1,$2,1,'active') ON CONFLICT DO NOTHING`, groupID, existingID); e != nil {
 				return nil, 500, "", e
+			}
+			if syncGroupMode {
+				if e = syncNodesIngressProtocolModeFromGroups(ctx, tx, []int64{existingID}); e != nil {
+					return nil, 500, "", e
+				}
 			}
 			if tlsPort > 0 {
 				if e = ensureNodeTLSInboundPort(ctx, tx, existingID, tlsPort); e != nil {
@@ -254,7 +294,7 @@ func (s *Server) redeemGroupInstall(ctx context.Context, tx pgx.Tx, r *http.Requ
 				return nil, 500, "", e
 			}
 			if syncGroupMode {
-				if _, e = tx.Exec(ctx, "UPDATE nodes SET deny_tcp_ingress=$2,deny_udp_ingress_creation=$3 WHERE id=$1", reuseID, groupDenyTCP, groupDenyUDP); e != nil {
+				if e = syncNodesIngressProtocolModeFromGroups(ctx, tx, []int64{reuseID}); e != nil {
 					return nil, 500, "", e
 				}
 			}

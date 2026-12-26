@@ -18,6 +18,10 @@ type Config struct {
 	Name                    string   `json:"name"`
 	Port                    int      `json:"port"`
 	QUICHopPorts            string   `json:"quic_hop_ports,omitempty"`
+	QUICObfsMode            string   `json:"quic_obfs_mode,omitempty"`
+	QUICObfsKey             string   `json:"quic_obfs_key,omitempty"`
+	ProbeBanThreshold       int      `json:"probe_ban_threshold,omitempty"`
+	ProbeBanSeconds         int      `json:"probe_ban_seconds,omitempty"`
 	Enabled                 bool     `json:"enabled"`
 	ProxyAccept             string   `json:"proxy_accept"`
 	AllowedSNI              []string `json:"allowed_sni"`
@@ -160,6 +164,52 @@ func (c *Config) Normalize() error {
 	}
 	c.QUICHopPorts = normalizedHop
 
+	if err := NormalizeQUICObfs(&c.QUICObfsMode, &c.QUICObfsKey); err != nil {
+		return err
+	}
+	if err := NormalizeProbeBan(&c.ProbeBanThreshold, &c.ProbeBanSeconds); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func NormalizeQUICObfs(mode, key *string) error {
+	m := strings.ToLower(strings.TrimSpace(*mode))
+	if m == "" {
+		m = "off"
+	}
+	if m != "off" && m != "compat" && m != "required" {
+		return errors.New("QUIC 传输混淆模式无效，仅支持关闭（off）、兼容双模（compat）或强制混淆（required）")
+	}
+	k := strings.TrimSpace(*key)
+	if strings.ContainsAny(k, "\r\n\x00") {
+		return errors.New("QUIC 混淆密钥不能包含换行或控制字符")
+	}
+	if len(k) > 128 {
+		return errors.New("QUIC 混淆密钥长度不能超过 128 字符")
+	}
+	if m != "off" && len(k) < 4 {
+		return errors.New("启用 QUIC Salamander 传输混淆时，混淆密钥长度须为 4–128 字符")
+	}
+	*mode = m
+	*key = k
+	return nil
+}
+
+func NormalizeProbeBan(threshold, seconds *int) error {
+	if *threshold < 0 || *threshold > 100 {
+		return errors.New("主动探测封禁阈值须为 0（关闭）或 3–100 次/分钟")
+	}
+	if *threshold > 0 && *threshold < 3 {
+		return errors.New("主动探测封禁阈值启用时须至少为 3 次/分钟，避免误伤正常重连")
+	}
+	if *seconds == 0 {
+		*seconds = 600
+	}
+	if *seconds < 60 || *seconds > 86400 {
+		return errors.New("探测来源静默封禁时长须为 60–86400 秒")
+	}
 	return nil
 }
 

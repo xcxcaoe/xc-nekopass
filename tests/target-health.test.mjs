@@ -2,9 +2,14 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   buildFirewallGuidance,
+  buildHysteriaClientSummary,
   isFirewallActionableError,
   parseTargetPortSpec,
-  targetHealthShortLabel
+  randomHighPort,
+  randomSecureKey,
+  targetHealthShortLabel,
+  tlsWarningAdvice,
+  tlsWarningLabel
 } from '../web/src/target-health.ts'
 
 test('parseTargetPortSpec parses ipv4, domain, ipv6 and udp ranges', () => {
@@ -62,4 +67,39 @@ test('buildFirewallGuidance converts port ranges and handles ipv6 + dns_failed s
   assert.ok(g.advisories.some(a => a.includes('域名解析失败')))
   assert.equal(isFirewallActionableError('dns_failed'), false)
   assert.equal(targetHealthShortLabel({ target: 'a:1', status: 'ok', error_code: 'ok', error_message: '', latency_ms: 32 }), '可达 32ms')
+})
+
+test('tlsWarning helpers and Hysteria2 client summary format correctly', () => {
+  assert.equal(tlsWarningLabel('self_signed_mismatch'), '自签且域名错配')
+  assert.equal(tlsWarningLabel('expired'), '证书已过期')
+  assert.equal(tlsWarningLabel(''), '')
+  const advice = tlsWarningAdvice({
+    target: 'origin.example.com:443',
+    status: 'ok',
+    error_code: 'ok',
+    error_message: '',
+    latency_ms: 25,
+    tls_warning: 'self_signed_mismatch',
+    tls_cert_subject: 'self.example.net'
+  })
+  assert.match(advice, /self\.example\.net/)
+  assert.match(advice, /Reality/)
+
+  const snippet = buildHysteriaClientSummary({
+    server: 'entry.example.com',
+    port: 35681,
+    hopPorts: '35682-35700',
+    sni: 'updates.cdn-apple.com',
+    obfsMode: 'required',
+    obfsKey: 'secret-key-example'
+  })
+  assert.match(snippet, /server: entry\.example\.com/)
+  assert.match(snippet, /ports: 35681,35682-35700/)
+  assert.match(snippet, /obfs: salamander/)
+  assert.match(snippet, /obfs-password: secret-key-example/)
+
+  const key = randomSecureKey(28)
+  assert.equal(key.length, 28)
+  const port = randomHighPort()
+  assert.ok(port >= 20000 && port <= 59999)
 })

@@ -194,6 +194,7 @@ type AgentMessage struct {
 	IpRecoveryStatus   *IPRecoveryStatus      `protobuf:"bytes,17,opt,name=ip_recovery_status,json=ipRecoveryStatus,proto3" json:"ip_recovery_status,omitempty"`
 	RuleTargetHealth   []*RuleTargetHealth    `protobuf:"bytes,18,rep,name=rule_target_health,json=ruleTargetHealth,proto3" json:"rule_target_health,omitempty"`
 	TargetCheckResults []*TargetCheckResponse `protobuf:"bytes,19,rep,name=target_check_results,json=targetCheckResults,proto3" json:"target_check_results,omitempty"`
+	FirewallStatus     *FirewallStatus        `protobuf:"bytes,20,opt,name=firewall_status,json=firewallStatus,proto3" json:"firewall_status,omitempty"`
 	unknownFields      protoimpl.UnknownFields
 	sizeCache          protoimpl.SizeCache
 }
@@ -357,6 +358,13 @@ func (x *AgentMessage) GetRuleTargetHealth() []*RuleTargetHealth {
 func (x *AgentMessage) GetTargetCheckResults() []*TargetCheckResponse {
 	if x != nil {
 		return x.TargetCheckResults
+	}
+	return nil
+}
+
+func (x *AgentMessage) GetFirewallStatus() *FirewallStatus {
+	if x != nil {
+		return x.FirewallStatus
 	}
 	return nil
 }
@@ -1111,10 +1119,14 @@ type SharedTLSInbound struct {
 	// Deprecated: Marked as deprecated in api/control.proto.
 	MinTlsVersion string `protobuf:"bytes,12,opt,name=min_tls_version,json=minTlsVersion,proto3" json:"min_tls_version,omitempty"`
 	// Explicit capability: shared listeners only inspect SNI and replay TLS bytes.
-	Passthrough   bool   `protobuf:"varint,13,opt,name=passthrough,proto3" json:"passthrough,omitempty"`
-	QuicHopPorts  string `protobuf:"bytes,14,opt,name=quic_hop_ports,json=quicHopPorts,proto3" json:"quic_hop_ports,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Passthrough       bool   `protobuf:"varint,13,opt,name=passthrough,proto3" json:"passthrough,omitempty"`
+	QuicHopPorts      string `protobuf:"bytes,14,opt,name=quic_hop_ports,json=quicHopPorts,proto3" json:"quic_hop_ports,omitempty"`
+	QuicObfsMode      string `protobuf:"bytes,15,opt,name=quic_obfs_mode,json=quicObfsMode,proto3" json:"quic_obfs_mode,omitempty"`
+	QuicObfsKey       string `protobuf:"bytes,16,opt,name=quic_obfs_key,json=quicObfsKey,proto3" json:"quic_obfs_key,omitempty"`
+	ProbeBanThreshold int32  `protobuf:"varint,17,opt,name=probe_ban_threshold,json=probeBanThreshold,proto3" json:"probe_ban_threshold,omitempty"`
+	ProbeBanSeconds   int32  `protobuf:"varint,18,opt,name=probe_ban_seconds,json=probeBanSeconds,proto3" json:"probe_ban_seconds,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
 }
 
 func (x *SharedTLSInbound) Reset() {
@@ -1246,6 +1258,34 @@ func (x *SharedTLSInbound) GetQuicHopPorts() string {
 		return x.QuicHopPorts
 	}
 	return ""
+}
+
+func (x *SharedTLSInbound) GetQuicObfsMode() string {
+	if x != nil {
+		return x.QuicObfsMode
+	}
+	return ""
+}
+
+func (x *SharedTLSInbound) GetQuicObfsKey() string {
+	if x != nil {
+		return x.QuicObfsKey
+	}
+	return ""
+}
+
+func (x *SharedTLSInbound) GetProbeBanThreshold() int32 {
+	if x != nil {
+		return x.ProbeBanThreshold
+	}
+	return 0
+}
+
+func (x *SharedTLSInbound) GetProbeBanSeconds() int32 {
+	if x != nil {
+		return x.ProbeBanSeconds
+	}
+	return 0
 }
 
 type ACMEHTTPEndpoint struct {
@@ -1498,6 +1538,7 @@ type EgressRule struct {
 	ExpiresUnix   int64                  `protobuf:"varint,6,opt,name=expires_unix,json=expiresUnix,proto3" json:"expires_unix,omitempty"`
 	Protocol      string                 `protobuf:"bytes,7,opt,name=protocol,proto3" json:"protocol,omitempty"`
 	SharedSni     bool                   `protobuf:"varint,8,opt,name=shared_sni,json=sharedSni,proto3" json:"shared_sni,omitempty"`
+	Sni           string                 `protobuf:"bytes,9,opt,name=sni,proto3" json:"sni,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1586,6 +1627,13 @@ func (x *EgressRule) GetSharedSni() bool {
 		return x.SharedSni
 	}
 	return false
+}
+
+func (x *EgressRule) GetSni() string {
+	if x != nil {
+		return x.Sni
+	}
+	return ""
 }
 
 type ControlMessage struct {
@@ -2035,6 +2083,7 @@ type NodeConfig struct {
 	ClientTcpBrutalEnabled bool                   `protobuf:"varint,31,opt,name=client_tcp_brutal_enabled,json=clientTcpBrutalEnabled,proto3" json:"client_tcp_brutal_enabled,omitempty"`
 	Mux                    *MuxConfig             `protobuf:"bytes,32,opt,name=mux,proto3" json:"mux,omitempty"`
 	ProxyNyanpassCompat    bool                   `protobuf:"varint,33,opt,name=proxy_nyanpass_compat,json=proxyNyanpassCompat,proto3" json:"proxy_nyanpass_compat,omitempty"`
+	AutoFirewall           bool                   `protobuf:"varint,34,opt,name=auto_firewall,json=autoFirewall,proto3" json:"auto_firewall,omitempty"`
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }
@@ -2296,6 +2345,13 @@ func (x *NodeConfig) GetMux() *MuxConfig {
 func (x *NodeConfig) GetProxyNyanpassCompat() bool {
 	if x != nil {
 		return x.ProxyNyanpassCompat
+	}
+	return false
+}
+
+func (x *NodeConfig) GetAutoFirewall() bool {
+	if x != nil {
+		return x.AutoFirewall
 	}
 	return false
 }
@@ -3689,15 +3745,17 @@ func (x *InterfaceTraffic) GetTxBytes() int64 {
 }
 
 type TargetHealth struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Target        string                 `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
-	Status        string                 `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
-	ErrorCode     string                 `protobuf:"bytes,3,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
-	ErrorMessage  string                 `protobuf:"bytes,4,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
-	LatencyMs     int32                  `protobuf:"varint,5,opt,name=latency_ms,json=latencyMs,proto3" json:"latency_ms,omitempty"`
-	CheckedUnix   int64                  `protobuf:"varint,6,opt,name=checked_unix,json=checkedUnix,proto3" json:"checked_unix,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Target         string                 `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	Status         string                 `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	ErrorCode      string                 `protobuf:"bytes,3,opt,name=error_code,json=errorCode,proto3" json:"error_code,omitempty"`
+	ErrorMessage   string                 `protobuf:"bytes,4,opt,name=error_message,json=errorMessage,proto3" json:"error_message,omitempty"`
+	LatencyMs      int32                  `protobuf:"varint,5,opt,name=latency_ms,json=latencyMs,proto3" json:"latency_ms,omitempty"`
+	CheckedUnix    int64                  `protobuf:"varint,6,opt,name=checked_unix,json=checkedUnix,proto3" json:"checked_unix,omitempty"`
+	TlsWarning     string                 `protobuf:"bytes,7,opt,name=tls_warning,json=tlsWarning,proto3" json:"tls_warning,omitempty"`
+	TlsCertSubject string                 `protobuf:"bytes,8,opt,name=tls_cert_subject,json=tlsCertSubject,proto3" json:"tls_cert_subject,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *TargetHealth) Reset() {
@@ -3772,6 +3830,20 @@ func (x *TargetHealth) GetCheckedUnix() int64 {
 	return 0
 }
 
+func (x *TargetHealth) GetTlsWarning() string {
+	if x != nil {
+		return x.TlsWarning
+	}
+	return ""
+}
+
+func (x *TargetHealth) GetTlsCertSubject() string {
+	if x != nil {
+		return x.TlsCertSubject
+	}
+	return ""
+}
+
 type RuleTargetHealth struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RuleId        int64                  `protobuf:"varint,1,opt,name=rule_id,json=ruleId,proto3" json:"rule_id,omitempty"`
@@ -3831,6 +3903,7 @@ type TargetCheckRequest struct {
 	SharedSni     bool                   `protobuf:"varint,3,opt,name=shared_sni,json=sharedSni,proto3" json:"shared_sni,omitempty"`
 	Targets       []string               `protobuf:"bytes,4,rep,name=targets,proto3" json:"targets,omitempty"`
 	RuleId        int64                  `protobuf:"varint,5,opt,name=rule_id,json=ruleId,proto3" json:"rule_id,omitempty"`
+	Sni           string                 `protobuf:"bytes,6,opt,name=sni,proto3" json:"sni,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3900,6 +3973,13 @@ func (x *TargetCheckRequest) GetRuleId() int64 {
 	return 0
 }
 
+func (x *TargetCheckRequest) GetSni() string {
+	if x != nil {
+		return x.Sni
+	}
+	return ""
+}
+
 type TargetCheckResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`
@@ -3960,6 +4040,90 @@ func (x *TargetCheckResponse) GetRuleId() int64 {
 	return 0
 }
 
+type FirewallStatus struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Enabled       bool                   `protobuf:"varint,1,opt,name=enabled,proto3" json:"enabled,omitempty"`
+	Backend       string                 `protobuf:"bytes,2,opt,name=backend,proto3" json:"backend,omitempty"`
+	State         string                 `protobuf:"bytes,3,opt,name=state,proto3" json:"state,omitempty"`
+	PortsSummary  string                 `protobuf:"bytes,4,opt,name=ports_summary,json=portsSummary,proto3" json:"ports_summary,omitempty"`
+	Error         string                 `protobuf:"bytes,5,opt,name=error,proto3" json:"error,omitempty"`
+	SyncedUnix    int64                  `protobuf:"varint,6,opt,name=synced_unix,json=syncedUnix,proto3" json:"synced_unix,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FirewallStatus) Reset() {
+	*x = FirewallStatus{}
+	mi := &file_api_control_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FirewallStatus) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FirewallStatus) ProtoMessage() {}
+
+func (x *FirewallStatus) ProtoReflect() protoreflect.Message {
+	mi := &file_api_control_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FirewallStatus.ProtoReflect.Descriptor instead.
+func (*FirewallStatus) Descriptor() ([]byte, []int) {
+	return file_api_control_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *FirewallStatus) GetEnabled() bool {
+	if x != nil {
+		return x.Enabled
+	}
+	return false
+}
+
+func (x *FirewallStatus) GetBackend() string {
+	if x != nil {
+		return x.Backend
+	}
+	return ""
+}
+
+func (x *FirewallStatus) GetState() string {
+	if x != nil {
+		return x.State
+	}
+	return ""
+}
+
+func (x *FirewallStatus) GetPortsSummary() string {
+	if x != nil {
+		return x.PortsSummary
+	}
+	return ""
+}
+
+func (x *FirewallStatus) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+func (x *FirewallStatus) GetSyncedUnix() int64 {
+	if x != nil {
+		return x.SyncedUnix
+	}
+	return 0
+}
+
 var File_api_control_proto protoreflect.FileDescriptor
 
 const file_api_control_proto_rawDesc = "" +
@@ -3977,7 +4141,7 @@ const file_api_control_proto_rawDesc = "" +
 	"\rcharged_bytes\x18\b \x01(\x03R\fchargedBytes\">\n" +
 	"\tRuleUsage\x12\x17\n" +
 	"\arule_id\x18\x01 \x01(\x03R\x06ruleId\x12\x18\n" +
-	"\atraffic\x18\x02 \x01(\x03R\atraffic\"\xac\a\n" +
+	"\atraffic\x18\x02 \x01(\x03R\atraffic\"\xf2\a\n" +
 	"\fAgentMessage\x12(\n" +
 	"\x05usage\x18\x01 \x03(\v2\x12.nekopass.v1.UsageR\x05usage\x125\n" +
 	"\n" +
@@ -4001,7 +4165,8 @@ const file_api_control_proto_rawDesc = "" +
 	"\tpublic_ip\x18\x10 \x01(\v2\x1b.nekopass.v1.PublicIPStatusR\bpublicIp\x12K\n" +
 	"\x12ip_recovery_status\x18\x11 \x01(\v2\x1d.nekopass.v1.IPRecoveryStatusR\x10ipRecoveryStatus\x12K\n" +
 	"\x12rule_target_health\x18\x12 \x03(\v2\x1d.nekopass.v1.RuleTargetHealthR\x10ruleTargetHealth\x12R\n" +
-	"\x14target_check_results\x18\x13 \x03(\v2 .nekopass.v1.TargetCheckResponseR\x12targetCheckResults\"[\n" +
+	"\x14target_check_results\x18\x13 \x03(\v2 .nekopass.v1.TargetCheckResponseR\x12targetCheckResults\x12D\n" +
+	"\x0ffirewall_status\x18\x14 \x01(\v2\x1b.nekopass.v1.FirewallStatusR\x0efirewallStatus\"[\n" +
 	"\x0ePublicIPStatus\x12\x12\n" +
 	"\x04ipv4\x18\x01 \x01(\tR\x04ipv4\x12\x12\n" +
 	"\x04ipv6\x18\x02 \x01(\tR\x04ipv6\x12!\n" +
@@ -4095,7 +4260,7 @@ const file_api_control_proto_rawDesc = "" +
 	"\vserver_name\x18\x02 \x01(\tR\n" +
 	"serverName\x12\x17\n" +
 	"\aroot_ca\x18\x03 \x01(\tR\x06rootCa\x12\x12\n" +
-	"\x04alpn\x18\x04 \x03(\tR\x04alpn\"\x88\x04\n" +
+	"\x04alpn\x18\x04 \x03(\tR\x04alpn\"\xae\x05\n" +
 	"\x10SharedTLSInbound\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\x03R\x02id\x12\x12\n" +
 	"\x04port\x18\x02 \x01(\x05R\x04port\x12\x18\n" +
@@ -4113,7 +4278,11 @@ const file_api_control_proto_rawDesc = "" +
 	"\x19handshake_timeout_seconds\x18\v \x01(\x05R\x17handshakeTimeoutSeconds\x12*\n" +
 	"\x0fmin_tls_version\x18\f \x01(\tB\x02\x18\x01R\rminTlsVersion\x12 \n" +
 	"\vpassthrough\x18\r \x01(\bR\vpassthrough\x12$\n" +
-	"\x0equic_hop_ports\x18\x0e \x01(\tR\fquicHopPorts\"b\n" +
+	"\x0equic_hop_ports\x18\x0e \x01(\tR\fquicHopPorts\x12$\n" +
+	"\x0equic_obfs_mode\x18\x0f \x01(\tR\fquicObfsMode\x12\"\n" +
+	"\rquic_obfs_key\x18\x10 \x01(\tR\vquicObfsKey\x12.\n" +
+	"\x13probe_ban_threshold\x18\x11 \x01(\x05R\x11probeBanThreshold\x12*\n" +
+	"\x11probe_ban_seconds\x18\x12 \x01(\x05R\x0fprobeBanSeconds\"b\n" +
 	"\x10ACMEHTTPEndpoint\x12\x12\n" +
 	"\x04port\x18\x01 \x01(\x05R\x04port\x12:\n" +
 	"\n" +
@@ -4136,7 +4305,7 @@ const file_api_control_proto_rawDesc = "" +
 	"\x0fmax_connections\x18\x02 \x01(\x05R\x0emaxConnections\x12\x1f\n" +
 	"\vmax_streams\x18\x03 \x01(\x05R\n" +
 	"maxStreams\x120\n" +
-	"\x14idle_timeout_seconds\x18\x04 \x01(\x05R\x12idleTimeoutSeconds\"\xff\x01\n" +
+	"\x14idle_timeout_seconds\x18\x04 \x01(\x05R\x12idleTimeoutSeconds\"\x91\x02\n" +
 	"\n" +
 	"EgressRule\x12\x17\n" +
 	"\arule_id\x18\x01 \x01(\x03R\x06ruleId\x12&\n" +
@@ -4148,7 +4317,8 @@ const file_api_control_proto_rawDesc = "" +
 	"\fexpires_unix\x18\x06 \x01(\x03R\vexpiresUnix\x12\x1a\n" +
 	"\bprotocol\x18\a \x01(\tR\bprotocol\x12\x1d\n" +
 	"\n" +
-	"shared_sni\x18\b \x01(\bR\tsharedSni\"\xd1\x04\n" +
+	"shared_sni\x18\b \x01(\bR\tsharedSni\x12\x10\n" +
+	"\x03sni\x18\t \x01(\tR\x03sni\"\xd1\x04\n" +
 	"\x0eControlMessage\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x03R\brevision\x12-\n" +
 	"\x05users\x18\x02 \x03(\v2\x17.nekopass.v1.UserPolicyR\x05users\x12'\n" +
@@ -4189,7 +4359,7 @@ const file_api_control_proto_rawDesc = "" +
 	"generation\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x14\n" +
 	"\x05state\x18\x03 \x01(\tR\x05state\x12\x14\n" +
-	"\x05error\x18\x04 \x01(\tR\x05error\"\xda\v\n" +
+	"\x05error\x18\x04 \x01(\tR\x05error\"\xff\v\n" +
 	"\n" +
 	"NodeConfig\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x1f\n" +
@@ -4227,7 +4397,8 @@ const file_api_control_proto_rawDesc = "" +
 	"\x0ebrutal_enabled\x18\x1e \x01(\bR\rbrutalEnabled\x129\n" +
 	"\x19client_tcp_brutal_enabled\x18\x1f \x01(\bR\x16clientTcpBrutalEnabled\x12(\n" +
 	"\x03mux\x18  \x01(\v2\x16.nekopass.v1.MuxConfigR\x03mux\x122\n" +
-	"\x15proxy_nyanpass_compat\x18! \x01(\bR\x13proxyNyanpassCompat\"\x98\x04\n" +
+	"\x15proxy_nyanpass_compat\x18! \x01(\bR\x13proxyNyanpassCompat\x12#\n" +
+	"\rauto_firewall\x18\" \x01(\bR\fautoFirewall\"\x98\x04\n" +
 	"\x10IPRecoveryConfig\x12\x18\n" +
 	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x1e\n" +
 	"\n" +
@@ -4406,7 +4577,7 @@ const file_api_control_proto_rawDesc = "" +
 	"\x10InterfaceTraffic\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x19\n" +
 	"\brx_bytes\x18\x02 \x01(\x03R\arxBytes\x12\x19\n" +
-	"\btx_bytes\x18\x03 \x01(\x03R\atxBytes\"\xc4\x01\n" +
+	"\btx_bytes\x18\x03 \x01(\x03R\atxBytes\"\x8f\x02\n" +
 	"\fTargetHealth\x12\x16\n" +
 	"\x06target\x18\x01 \x01(\tR\x06target\x12\x16\n" +
 	"\x06status\x18\x02 \x01(\tR\x06status\x12\x1d\n" +
@@ -4415,10 +4586,13 @@ const file_api_control_proto_rawDesc = "" +
 	"\rerror_message\x18\x04 \x01(\tR\ferrorMessage\x12\x1d\n" +
 	"\n" +
 	"latency_ms\x18\x05 \x01(\x05R\tlatencyMs\x12!\n" +
-	"\fchecked_unix\x18\x06 \x01(\x03R\vcheckedUnix\"`\n" +
+	"\fchecked_unix\x18\x06 \x01(\x03R\vcheckedUnix\x12\x1f\n" +
+	"\vtls_warning\x18\a \x01(\tR\n" +
+	"tlsWarning\x12(\n" +
+	"\x10tls_cert_subject\x18\b \x01(\tR\x0etlsCertSubject\"`\n" +
 	"\x10RuleTargetHealth\x12\x17\n" +
 	"\arule_id\x18\x01 \x01(\x03R\x06ruleId\x123\n" +
-	"\atargets\x18\x02 \x03(\v2\x19.nekopass.v1.TargetHealthR\atargets\"\xa1\x01\n" +
+	"\atargets\x18\x02 \x03(\v2\x19.nekopass.v1.TargetHealthR\atargets\"\xb3\x01\n" +
 	"\x12TargetCheckRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x12\x1a\n" +
@@ -4426,12 +4600,21 @@ const file_api_control_proto_rawDesc = "" +
 	"\n" +
 	"shared_sni\x18\x03 \x01(\bR\tsharedSni\x12\x18\n" +
 	"\atargets\x18\x04 \x03(\tR\atargets\x12\x17\n" +
-	"\arule_id\x18\x05 \x01(\x03R\x06ruleId\"\x82\x01\n" +
+	"\arule_id\x18\x05 \x01(\x03R\x06ruleId\x12\x10\n" +
+	"\x03sni\x18\x06 \x01(\tR\x03sni\"\x82\x01\n" +
 	"\x13TargetCheckResponse\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x123\n" +
 	"\atargets\x18\x02 \x03(\v2\x19.nekopass.v1.TargetHealthR\atargets\x12\x17\n" +
-	"\arule_id\x18\x03 \x01(\x03R\x06ruleId2P\n" +
+	"\arule_id\x18\x03 \x01(\x03R\x06ruleId\"\xb6\x01\n" +
+	"\x0eFirewallStatus\x12\x18\n" +
+	"\aenabled\x18\x01 \x01(\bR\aenabled\x12\x18\n" +
+	"\abackend\x18\x02 \x01(\tR\abackend\x12\x14\n" +
+	"\x05state\x18\x03 \x01(\tR\x05state\x12#\n" +
+	"\rports_summary\x18\x04 \x01(\tR\fportsSummary\x12\x14\n" +
+	"\x05error\x18\x05 \x01(\tR\x05error\x12\x1f\n" +
+	"\vsynced_unix\x18\x06 \x01(\x03R\n" +
+	"syncedUnix2P\n" +
 	"\aControl\x12E\n" +
 	"\aConnect\x12\x19.nekopass.v1.AgentMessage\x1a\x1b.nekopass.v1.ControlMessage(\x010\x01B0Z.github.com/nekopass/nekopass/internal/protocolb\x06proto3"
 
@@ -4447,7 +4630,7 @@ func file_api_control_proto_rawDescGZIP() []byte {
 	return file_api_control_proto_rawDescData
 }
 
-var file_api_control_proto_msgTypes = make([]protoimpl.MessageInfo, 35)
+var file_api_control_proto_msgTypes = make([]protoimpl.MessageInfo, 36)
 var file_api_control_proto_goTypes = []any{
 	(*Usage)(nil),               // 0: nekopass.v1.Usage
 	(*RuleUsage)(nil),           // 1: nekopass.v1.RuleUsage
@@ -4484,6 +4667,7 @@ var file_api_control_proto_goTypes = []any{
 	(*RuleTargetHealth)(nil),    // 32: nekopass.v1.RuleTargetHealth
 	(*TargetCheckRequest)(nil),  // 33: nekopass.v1.TargetCheckRequest
 	(*TargetCheckResponse)(nil), // 34: nekopass.v1.TargetCheckResponse
+	(*FirewallStatus)(nil),      // 35: nekopass.v1.FirewallStatus
 }
 var file_api_control_proto_depIdxs = []int32{
 	0,  // 0: nekopass.v1.AgentMessage.usage:type_name -> nekopass.v1.Usage
@@ -4495,49 +4679,50 @@ var file_api_control_proto_depIdxs = []int32{
 	21, // 6: nekopass.v1.AgentMessage.ip_recovery_status:type_name -> nekopass.v1.IPRecoveryStatus
 	32, // 7: nekopass.v1.AgentMessage.rule_target_health:type_name -> nekopass.v1.RuleTargetHealth
 	34, // 8: nekopass.v1.AgentMessage.target_check_results:type_name -> nekopass.v1.TargetCheckResponse
-	26, // 9: nekopass.v1.Rule.tls:type_name -> nekopass.v1.TLSClientConfig
-	7,  // 10: nekopass.v1.Rule.origin_tls:type_name -> nekopass.v1.OriginTLSConfig
-	6,  // 11: nekopass.v1.Rule.egress_peers:type_name -> nekopass.v1.EgressPeer
-	24, // 12: nekopass.v1.Rule.random:type_name -> nekopass.v1.RandomConfig
-	11, // 13: nekopass.v1.Rule.congestion:type_name -> nekopass.v1.TunnelCongestion
-	12, // 14: nekopass.v1.Rule.mux:type_name -> nekopass.v1.MuxConfig
-	26, // 15: nekopass.v1.EgressPeer.tls:type_name -> nekopass.v1.TLSClientConfig
-	24, // 16: nekopass.v1.EgressPeer.random:type_name -> nekopass.v1.RandomConfig
-	11, // 17: nekopass.v1.EgressPeer.congestion:type_name -> nekopass.v1.TunnelCongestion
-	12, // 18: nekopass.v1.EgressPeer.mux:type_name -> nekopass.v1.MuxConfig
-	28, // 19: nekopass.v1.ACMEHTTPEndpoint.challenges:type_name -> nekopass.v1.ACMEChallenge
-	11, // 20: nekopass.v1.TunnelLink.congestion:type_name -> nekopass.v1.TunnelCongestion
-	4,  // 21: nekopass.v1.ControlMessage.users:type_name -> nekopass.v1.UserPolicy
-	5,  // 22: nekopass.v1.ControlMessage.rules:type_name -> nekopass.v1.Rule
-	19, // 23: nekopass.v1.ControlMessage.node:type_name -> nekopass.v1.NodeConfig
-	0,  // 24: nekopass.v1.ControlMessage.acknowledged_usage:type_name -> nekopass.v1.Usage
-	10, // 25: nekopass.v1.ControlMessage.tunnel_links:type_name -> nekopass.v1.TunnelLink
-	13, // 26: nekopass.v1.ControlMessage.egress_rules:type_name -> nekopass.v1.EgressRule
-	17, // 27: nekopass.v1.ControlMessage.update:type_name -> nekopass.v1.UpdateRequest
-	16, // 28: nekopass.v1.ControlMessage.state_restore:type_name -> nekopass.v1.StateRestore
-	33, // 29: nekopass.v1.ControlMessage.target_checks:type_name -> nekopass.v1.TargetCheckRequest
-	15, // 30: nekopass.v1.StateRestore.users:type_name -> nekopass.v1.UserStateBaseline
-	1,  // 31: nekopass.v1.StateRestore.rules:type_name -> nekopass.v1.RuleUsage
-	27, // 32: nekopass.v1.NodeConfig.tls:type_name -> nekopass.v1.TLSServerConfig
-	22, // 33: nekopass.v1.NodeConfig.ddns:type_name -> nekopass.v1.DDNSConfig
-	20, // 34: nekopass.v1.NodeConfig.ip_recovery:type_name -> nekopass.v1.IPRecoveryConfig
-	8,  // 35: nekopass.v1.NodeConfig.tls_inbounds:type_name -> nekopass.v1.SharedTLSInbound
-	9,  // 36: nekopass.v1.NodeConfig.acme_http:type_name -> nekopass.v1.ACMEHTTPEndpoint
-	24, // 37: nekopass.v1.NodeConfig.random:type_name -> nekopass.v1.RandomConfig
-	12, // 38: nekopass.v1.NodeConfig.mux:type_name -> nekopass.v1.MuxConfig
-	25, // 39: nekopass.v1.TLSClientConfig.quic_padding:type_name -> nekopass.v1.QUICPaddingConfig
-	28, // 40: nekopass.v1.TLSServerConfig.challenges:type_name -> nekopass.v1.ACMEChallenge
-	25, // 41: nekopass.v1.TLSServerConfig.quic_padding:type_name -> nekopass.v1.QUICPaddingConfig
-	30, // 42: nekopass.v1.Probe.network_counters:type_name -> nekopass.v1.InterfaceTraffic
-	31, // 43: nekopass.v1.RuleTargetHealth.targets:type_name -> nekopass.v1.TargetHealth
-	31, // 44: nekopass.v1.TargetCheckResponse.targets:type_name -> nekopass.v1.TargetHealth
-	2,  // 45: nekopass.v1.Control.Connect:input_type -> nekopass.v1.AgentMessage
-	14, // 46: nekopass.v1.Control.Connect:output_type -> nekopass.v1.ControlMessage
-	46, // [46:47] is the sub-list for method output_type
-	45, // [45:46] is the sub-list for method input_type
-	45, // [45:45] is the sub-list for extension type_name
-	45, // [45:45] is the sub-list for extension extendee
-	0,  // [0:45] is the sub-list for field type_name
+	35, // 9: nekopass.v1.AgentMessage.firewall_status:type_name -> nekopass.v1.FirewallStatus
+	26, // 10: nekopass.v1.Rule.tls:type_name -> nekopass.v1.TLSClientConfig
+	7,  // 11: nekopass.v1.Rule.origin_tls:type_name -> nekopass.v1.OriginTLSConfig
+	6,  // 12: nekopass.v1.Rule.egress_peers:type_name -> nekopass.v1.EgressPeer
+	24, // 13: nekopass.v1.Rule.random:type_name -> nekopass.v1.RandomConfig
+	11, // 14: nekopass.v1.Rule.congestion:type_name -> nekopass.v1.TunnelCongestion
+	12, // 15: nekopass.v1.Rule.mux:type_name -> nekopass.v1.MuxConfig
+	26, // 16: nekopass.v1.EgressPeer.tls:type_name -> nekopass.v1.TLSClientConfig
+	24, // 17: nekopass.v1.EgressPeer.random:type_name -> nekopass.v1.RandomConfig
+	11, // 18: nekopass.v1.EgressPeer.congestion:type_name -> nekopass.v1.TunnelCongestion
+	12, // 19: nekopass.v1.EgressPeer.mux:type_name -> nekopass.v1.MuxConfig
+	28, // 20: nekopass.v1.ACMEHTTPEndpoint.challenges:type_name -> nekopass.v1.ACMEChallenge
+	11, // 21: nekopass.v1.TunnelLink.congestion:type_name -> nekopass.v1.TunnelCongestion
+	4,  // 22: nekopass.v1.ControlMessage.users:type_name -> nekopass.v1.UserPolicy
+	5,  // 23: nekopass.v1.ControlMessage.rules:type_name -> nekopass.v1.Rule
+	19, // 24: nekopass.v1.ControlMessage.node:type_name -> nekopass.v1.NodeConfig
+	0,  // 25: nekopass.v1.ControlMessage.acknowledged_usage:type_name -> nekopass.v1.Usage
+	10, // 26: nekopass.v1.ControlMessage.tunnel_links:type_name -> nekopass.v1.TunnelLink
+	13, // 27: nekopass.v1.ControlMessage.egress_rules:type_name -> nekopass.v1.EgressRule
+	17, // 28: nekopass.v1.ControlMessage.update:type_name -> nekopass.v1.UpdateRequest
+	16, // 29: nekopass.v1.ControlMessage.state_restore:type_name -> nekopass.v1.StateRestore
+	33, // 30: nekopass.v1.ControlMessage.target_checks:type_name -> nekopass.v1.TargetCheckRequest
+	15, // 31: nekopass.v1.StateRestore.users:type_name -> nekopass.v1.UserStateBaseline
+	1,  // 32: nekopass.v1.StateRestore.rules:type_name -> nekopass.v1.RuleUsage
+	27, // 33: nekopass.v1.NodeConfig.tls:type_name -> nekopass.v1.TLSServerConfig
+	22, // 34: nekopass.v1.NodeConfig.ddns:type_name -> nekopass.v1.DDNSConfig
+	20, // 35: nekopass.v1.NodeConfig.ip_recovery:type_name -> nekopass.v1.IPRecoveryConfig
+	8,  // 36: nekopass.v1.NodeConfig.tls_inbounds:type_name -> nekopass.v1.SharedTLSInbound
+	9,  // 37: nekopass.v1.NodeConfig.acme_http:type_name -> nekopass.v1.ACMEHTTPEndpoint
+	24, // 38: nekopass.v1.NodeConfig.random:type_name -> nekopass.v1.RandomConfig
+	12, // 39: nekopass.v1.NodeConfig.mux:type_name -> nekopass.v1.MuxConfig
+	25, // 40: nekopass.v1.TLSClientConfig.quic_padding:type_name -> nekopass.v1.QUICPaddingConfig
+	28, // 41: nekopass.v1.TLSServerConfig.challenges:type_name -> nekopass.v1.ACMEChallenge
+	25, // 42: nekopass.v1.TLSServerConfig.quic_padding:type_name -> nekopass.v1.QUICPaddingConfig
+	30, // 43: nekopass.v1.Probe.network_counters:type_name -> nekopass.v1.InterfaceTraffic
+	31, // 44: nekopass.v1.RuleTargetHealth.targets:type_name -> nekopass.v1.TargetHealth
+	31, // 45: nekopass.v1.TargetCheckResponse.targets:type_name -> nekopass.v1.TargetHealth
+	2,  // 46: nekopass.v1.Control.Connect:input_type -> nekopass.v1.AgentMessage
+	14, // 47: nekopass.v1.Control.Connect:output_type -> nekopass.v1.ControlMessage
+	47, // [47:48] is the sub-list for method output_type
+	46, // [46:47] is the sub-list for method input_type
+	46, // [46:46] is the sub-list for extension type_name
+	46, // [46:46] is the sub-list for extension extendee
+	0,  // [0:46] is the sub-list for field type_name
 }
 
 func init() { file_api_control_proto_init() }
@@ -4551,7 +4736,7 @@ func file_api_control_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_api_control_proto_rawDesc), len(file_api_control_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   35,
+			NumMessages:   36,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

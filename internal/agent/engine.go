@@ -89,6 +89,8 @@ type Engine struct {
 	updateDirectory  string
 	updateStatus     *pb.UpdateStatus
 	targetHealth     *targetHealthMonitor
+	dnsCache         *targetDNSCache
+	firewall         *firewallManager
 }
 
 var buffers = sync.Pool{New: func() any { b := make([]byte, BufferSize); return &b }}
@@ -141,6 +143,12 @@ func NewEngine(s *State, maxConnections int64) (*Engine, error) {
 	}
 	e.egress = newEgressManager(e.h2, &e.udpQueued)
 	e.targetHealth = newTargetHealthMonitor(e)
+	e.dnsCache = newTargetDNSCache()
+	e.firewall = newFirewallManager(func() {
+		if e.targetHealth != nil {
+			e.targetHealth.signalSession()
+		}
+	})
 	return e, nil
 }
 func (e *Engine) Apply(c *pb.ControlMessage) error {
@@ -312,6 +320,12 @@ func (e *Engine) Apply(c *pb.ControlMessage) error {
 	if e.targetHealth != nil {
 		e.targetHealth.updateRules(e.collectTargetRuleSpecsLocked(c))
 		e.targetHealth.enqueueChecks(c.TargetChecks)
+	}
+	if e.firewall != nil {
+		fwSpec := e.collectFirewallSpecLocked(c)
+		if fwSpec.enabled || e.firewall.status() != nil {
+			e.firewall.enqueue(fwSpec)
+		}
 	}
 	e.syncError = strings.Join(errs, "; ")
 	if len(errs) == 0 {
@@ -585,6 +599,9 @@ func (e *Engine) Report() (*pb.AgentMessage, error) {
 		defer a.mu.Unlock()
 	}
 	r := &pb.AgentMessage{ProtocolVersion: pb.CurrentVersion, AgentVersion: release.Version, UpdateSupported: e.updateDirectory != "", UpdateStatus: e.readUpdateStatus(), AcmeAck: e.acmeAck.Load(), Probe: e.probe.Load(), InstanceId: e.state.Instance, AppliedRevision: e.revision, Error: e.syncError, ActiveConnections: e.connections.Load(), DdnsStatus: e.ddnsStatus.Load(), PublicIp: e.publicIP.Load(), IpRecoveryStatus: e.ipRecoveryStatus.Load()}
+	if e.firewall != nil {
+		r.FirewallStatus = e.firewall.status()
+	}
 	if e.targetHealth != nil {
 		r.RuleTargetHealth, r.TargetCheckResults = e.targetHealth.report()
 	}
@@ -690,6 +707,9 @@ func (e *Engine) Close() {
 		l.conn.Close()
 	}
 	e.mu.Unlock()
+	if e.firewall != nil {
+		e.firewall.cleanup()
+	}
 	e.targetHealth.close()
 	e.egress.close()
 	e.h2.Close()

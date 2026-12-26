@@ -22,6 +22,11 @@ type nodeGroupInput struct {
 	PublicAddress         string            `json:"public_address"`
 	IngressTLSPort        int               `json:"ingress_tls_port"`
 	IngressQUICHopPorts   string            `json:"ingress_quic_hop_ports"`
+	AutoFirewall          bool              `json:"auto_firewall"`
+	QUICObfsMode          string            `json:"quic_obfs_mode"`
+	QUICObfsKey           string            `json:"quic_obfs_key"`
+	ProbeBanThreshold     int               `json:"probe_ban_threshold"`
+	ProbeBanSeconds       int               `json:"probe_ban_seconds"`
 	IngressProtocolMode   string            `json:"ingress_protocol_mode,omitempty"`
 	DefaultRuleBalance    string            `json:"default_rule_balance,omitempty"`
 	ApplyRuleBalance      bool              `json:"apply_rule_balance,omitempty"`
@@ -58,6 +63,12 @@ func (v *nodeGroupInput) normalize() error {
 		v.IngressQUICHopPorts = normalizedHop
 	} else {
 		v.IngressQUICHopPorts = ""
+	}
+	if err := tlsinbound.NormalizeQUICObfs(&v.QUICObfsMode, &v.QUICObfsKey); err != nil {
+		return err
+	}
+	if err := tlsinbound.NormalizeProbeBan(&v.ProbeBanThreshold, &v.ProbeBanSeconds); err != nil {
+		return err
 	}
 	v.GroupKind = strings.ToLower(strings.TrimSpace(v.GroupKind))
 	if v.GroupKind != "" && v.GroupKind != "ingress" && v.GroupKind != "egress" && v.GroupKind != "hybrid" {

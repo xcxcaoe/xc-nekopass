@@ -30,6 +30,7 @@ type tlsInboundListener struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	snapshot   atomic.Pointer[inboundSnapshot]
+	guard      *probeGuard
 	mu         sync.Mutex
 	handshakes int
 	peers      map[string]int
@@ -172,12 +173,19 @@ func (e *Engine) configureTLSInbounds(c *pb.ControlMessage, restart bool) []stri
 				continue
 			}
 			ctx, cancel := context.WithCancel(context.Background())
-			l = &tlsInboundListener{ln: ln, address: net.JoinHostPort(c.Node.ListenHost, strconv.Itoa(int(cfg.Port))), ctx: ctx, cancel: cancel, peers: map[string]int{}}
+			guard := newProbeGuard(int(cfg.ProbeBanThreshold), int(cfg.ProbeBanSeconds))
+			if guard == nil {
+				guard = &probeGuard{entries: map[string]*probeGuardEntry{}}
+			}
+			l = &tlsInboundListener{ln: ln, address: net.JoinHostPort(c.Node.ListenHost, strconv.Itoa(int(cfg.Port))), ctx: ctx, cancel: cancel, guard: guard, peers: map[string]int{}}
 			e.tlsInbounds[id] = l
 			l.snapshot.Store(snapshot)
 			e.wg.Add(1)
 			go e.acceptTLSInbound(l)
 		} else {
+			if l.guard != nil {
+				l.guard.update(int(cfg.ProbeBanThreshold), int(cfg.ProbeBanSeconds))
+			}
 			l.snapshot.Store(snapshot)
 		}
 	}
@@ -193,6 +201,10 @@ func (e *Engine) acceptTLSInbound(l *tlsInboundListener) {
 		}
 		cfg := l.snapshot.Load().config
 		peer, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
+		if l.guard != nil && l.guard.isBanned(peer, time.Now()) {
+			conn.Close()
+			continue
+		}
 		active := e.connections.Add(1)
 		if cap := e.maxConnections.Load(); cap > 0 && active > cap {
 			e.connections.Add(-1)
@@ -238,10 +250,16 @@ func (e *Engine) serveTLSInbound(l *tlsInboundListener, raw net.Conn, peer strin
 	}
 	name, prefix, err := tlsinbound.ReadClientHello(client)
 	if err != nil || name == "" && cfg.RejectEmptySni {
+		if l.guard != nil && l.ctx.Err() == nil {
+			l.guard.recordFailure(peer, time.Now())
+		}
 		return
 	}
 	allow := tlsinbound.Config{AllowedSNI: cfg.AllowedSni}
 	if name != "" && !allow.Allows(name) {
+		if l.guard != nil {
+			l.guard.recordFailure(peer, time.Now())
+		}
 		return
 	}
 	selected := snapshot.names[name]
@@ -249,7 +267,13 @@ func (e *Engine) serveTLSInbound(l *tlsInboundListener, raw net.Conn, peer strin
 	if selected == nil && !snapshot.claimed[name] {
 		selected = snapshot.routes[cfg.DefaultRuleId]
 	}
-	if selected == nil || selected.l.ctx.Err() != nil || !selected.account.acquire() {
+	if selected == nil {
+		if l.guard != nil && !snapshot.claimed[name] {
+			l.guard.recordFailure(peer, time.Now())
+		}
+		return
+	}
+	if selected.l.ctx.Err() != nil || !selected.account.acquire() {
 		return
 	}
 	defer selected.account.active.Add(-1)

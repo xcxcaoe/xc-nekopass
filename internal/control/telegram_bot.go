@@ -318,7 +318,7 @@ func (s *Server) handleTelegramUpdate(ctx context.Context, api telegram.API, tok
 }
 
 func (s *Server) telegramHome(ctx context.Context, cfg SystemSettings) (string, error) {
-	var users, rules, nodes, online, unhealthyRules int64
+	var users, rules, nodes, online, unhealthyRules, fwErrNodes int64
 	err := s.Pool.QueryRow(ctx, `
 		SELECT
 			(SELECT count(*) FROM users),
@@ -329,8 +329,9 @@ func (s *Server) telegramHome(ctx context.Context, cfg SystemSettings) (string, 
 			 FROM rule_target_health h
 			 JOIN rules r ON r.id=h.rule_id AND r.enabled
 			 JOIN nodes hn ON hn.id=h.node_id AND hn.enabled AND hn.last_seen>now()-interval '60 seconds'
-			 WHERE h.status='error' AND h.checked_at>now()-interval '5 minutes')
-		FROM nodes`).Scan(&users, &rules, &nodes, &online, &unhealthyRules)
+			 WHERE h.status='error' AND h.checked_at>now()-interval '5 minutes'),
+			count(*) FILTER(WHERE enabled AND last_seen>now()-interval '12 seconds' AND COALESCE(firewall_status->>'state','')='error')
+		FROM nodes`).Scan(&users, &rules, &nodes, &online, &unhealthyRules, &fwErrNodes)
 	if err != nil {
 		return "", err
 	}
@@ -338,7 +339,11 @@ func (s *Server) telegramHome(ctx context.Context, cfg SystemSettings) (string, 
 	if unhealthyRules > 0 {
 		ruleSummary = fmt.Sprintf("%d（⚠️ %d 条目标异常）", rules, unhealthyRules)
 	}
-	return fmt.Sprintf("<b>🐾 %s · 面板概览</b>\n━━━━━━━━━━━━━━\n版本  <code>%s</code>\n用户  %d · 规则  %s\n节点  %d / %d 在线\n\n<b>🖥 面板机器</b>\n%s\n━━━━━━━━━━━━━━\n%s (UTC+8)", tgText(cfg.SiteName), tgText(release.Version), users, ruleSummary, online, nodes, telegramMetrics(s.panelProbe.Load()), time.Now().In(time.FixedZone("UTC+8", 8*3600)).Format("2006-01-02 15:04:05")), nil
+	nodeSummary := fmt.Sprintf("%d / %d 在线", online, nodes)
+	if fwErrNodes > 0 {
+		nodeSummary = fmt.Sprintf("%d / %d 在线（⚠️ %d 台防火墙同步异常）", online, nodes, fwErrNodes)
+	}
+	return fmt.Sprintf("<b>🐾 %s · 面板概览</b>\n━━━━━━━━━━━━━━\n版本  <code>%s</code>\n用户  %d · 规则  %s\n节点  %s\n\n<b>🖥 面板机器</b>\n%s\n━━━━━━━━━━━━━━\n%s (UTC+8)", tgText(cfg.SiteName), tgText(release.Version), users, ruleSummary, nodeSummary, telegramMetrics(s.panelProbe.Load()), time.Now().In(time.FixedZone("UTC+8", 8*3600)).Format("2006-01-02 15:04:05")), nil
 }
 func (s *Server) telegramNodes(ctx context.Context, page int) (string, *telegram.Keyboard, error) {
 	var count int

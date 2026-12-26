@@ -34,10 +34,12 @@ type quicInboundRoute struct {
 }
 
 type quicInboundSnapshot struct {
-	config  *pb.SharedTLSInbound
-	names   map[string]*quicInboundRoute
-	routes  map[int64]*quicInboundRoute
-	claimed map[string]bool
+	config   *pb.SharedTLSInbound
+	names    map[string]*quicInboundRoute
+	routes   map[int64]*quicInboundRoute
+	claimed  map[string]bool
+	obfsMode string
+	obfs     *tlsinbound.SalamanderObfuscator
 }
 
 type quicPeerKey struct {
@@ -53,6 +55,7 @@ type quicReplyTarget struct {
 type quicPendingHandshake struct {
 	created   time.Time
 	peerIP    string
+	obfs      *tlsinbound.SalamanderObfuscator
 	cryptoBuf tlsinbound.QUICCryptoBuffer
 	packets   [][]byte
 	bytes     int
@@ -61,6 +64,7 @@ type quicPendingHandshake struct {
 type quicSession struct {
 	listener     *quicInboundListener
 	route        *quicInboundRoute
+	obfs         *tlsinbound.SalamanderObfuscator
 	peerAddr     netip.Addr
 	peerIP       string
 	activePort   int
@@ -82,6 +86,7 @@ type quicInboundListener struct {
 	ctx        context.Context
 	cancel     context.CancelFunc
 	snapshot   atomic.Pointer[quicInboundSnapshot]
+	guard      *probeGuard
 
 	mu           sync.RWMutex
 	sessions     map[quicPeerKey]*quicSession
@@ -185,11 +190,28 @@ func (e *Engine) configureQUICInbounds(c *pb.ControlMessage, restart bool) []str
 		if l != nil {
 			old = l.snapshot.Load()
 		}
+		obfsMode := cfg.QuicObfsMode
+		if obfsMode == "" {
+			obfsMode = "off"
+		}
+		var obfs *tlsinbound.SalamanderObfuscator
+		if obfsMode == "compat" || obfsMode == "required" {
+			var obfsErr error
+			obfs, obfsErr = tlsinbound.NewSalamanderObfuscator([]byte(cfg.QuicObfsKey))
+			if obfsErr != nil {
+				errs = append(errs, fmt.Sprintf("QUIC inbound %d: invalid obfs key", id))
+				continue
+			}
+		} else {
+			obfsMode = "off"
+		}
 		snapshot := &quicInboundSnapshot{
-			config:  cfg,
-			names:   map[string]*quicInboundRoute{},
-			routes:  map[int64]*quicInboundRoute{},
-			claimed: map[string]bool{},
+			config:   cfg,
+			names:    map[string]*quicInboundRoute{},
+			routes:   map[int64]*quicInboundRoute{},
+			claimed:  map[string]bool{},
+			obfsMode: obfsMode,
+			obfs:     obfs,
 		}
 		for _, rule := range c.Rules {
 			if rule.TlsInboundId == id && rule.Protocol == "udp" {
@@ -291,12 +313,17 @@ func (e *Engine) configureQUICInbounds(c *pb.ControlMessage, restart bool) []str
 				continue
 			}
 			ctx, cancel := context.WithCancel(context.Background())
+			guard := newProbeGuard(int(cfg.ProbeBanThreshold), int(cfg.ProbeBanSeconds))
+			if guard == nil {
+				guard = &probeGuard{entries: map[string]*probeGuardEntry{}}
+			}
 			l = &quicInboundListener{
 				listenHost:   c.Node.ListenHost,
 				hopSpec:      wantedHop[id],
 				conns:        conns,
 				ctx:          ctx,
 				cancel:       cancel,
+				guard:        guard,
 				sessions:     map[quicPeerKey]*quicSession{},
 				dcids:        map[string]*quicSession{},
 				dcidLens:     map[int]int{},
@@ -310,6 +337,9 @@ func (e *Engine) configureQUICInbounds(c *pb.ControlMessage, restart bool) []str
 				go e.readQUICPort(l, p, conn)
 			}
 		} else {
+			if l.guard != nil {
+				l.guard.update(int(cfg.ProbeBanThreshold), int(cfg.ProbeBanSeconds))
+			}
 			l.snapshot.Store(snapshot)
 		}
 	}
@@ -340,7 +370,7 @@ func (l *quicInboundListener) prunePendingLocked(now time.Time) {
 // active server-assigned Destination Connection ID from the same client IP, allowing
 // seamless Hysteria2 port hopping across ports and NAT source-port changes without
 // exposing any unauthenticated probe response.
-func (l *quicInboundListener) lookupMigratedSessionLocked(pkt []byte, port int, conn *net.UDPConn, source netip.AddrPort) *quicSession {
+func (l *quicInboundListener) lookupMigratedSessionLocked(pkt []byte, port int, conn *net.UDPConn, source netip.AddrPort, expectObfs bool) *quicSession {
 	// QUIC Short Header (1-RTT): header form bit (0x80) == 0, fixed bit (0x40) == 1.
 	if len(pkt) < 5 || pkt[0]&0xc0 != 0x40 || len(l.dcidLens) == 0 {
 		return nil
@@ -351,6 +381,9 @@ func (l *quicInboundListener) lookupMigratedSessionLocked(pkt []byte, port int, 
 		}
 		cand := l.dcids[string(pkt[1:1+cidLen])]
 		if cand == nil || cand.ctx.Err() != nil {
+			continue
+		}
+		if (cand.obfs != nil) != expectObfs {
 			continue
 		}
 		// Require same client IP to prevent cross-peer session hijacking while
@@ -401,12 +434,14 @@ func (e *Engine) readQUICPort(l *quicInboundListener, port int, conn *net.UDPCon
 	}()
 
 	buffer := make([]byte, maxDatagram)
+	deobfsBuf := make([]byte, maxDatagram)
 	lastPrune := time.Now()
 	for {
 		n, source, err := conn.ReadFromUDPAddrPort(buffer)
 		if err != nil {
 			return
 		}
+		raw := buffer[:n]
 		source = netip.AddrPortFrom(source.Addr().Unmap(), source.Port())
 		key := quicPeerKey{port: port, source: source}
 
@@ -414,51 +449,137 @@ func (e *Engine) readQUICPort(l *quicInboundListener, port int, conn *net.UDPCon
 		// zero Account mutex lock. Handles >99.9% of steady-state Hysteria2 packets.
 		l.mu.RLock()
 		if session := l.sessions[key]; session != nil {
-			e.enqueueQUICPacket(session, buffer[:n])
+			if session.obfs != nil {
+				if dn := session.obfs.DeobfuscateTo(raw, deobfsBuf); dn > 0 {
+					e.enqueueQUICPacket(session, deobfsBuf[:dn])
+				}
+			} else {
+				e.enqueueQUICPacket(session, raw)
+			}
 			l.mu.RUnlock()
 			continue
 		}
 		l.mu.RUnlock()
 
 		now := time.Now()
+		peerIP := source.Addr().String()
+		if l.guard != nil && l.guard.isBanned(peerIP, now) {
+			continue
+		}
+
 		l.mu.Lock()
 		if now.Sub(lastPrune) > time.Second {
 			l.prunePendingLocked(now)
 			lastPrune = now
 		}
 
-		// Re-check under write lock, then attempt QUIC 1-RTT DCID seamless migration.
-		session := l.sessions[key]
-		if session == nil {
-			session = l.lookupMigratedSessionLocked(buffer[:n], port, conn, source)
+		// Re-check under write lock.
+		if session := l.sessions[key]; session != nil {
+			if session.obfs != nil {
+				if dn := session.obfs.DeobfuscateTo(raw, deobfsBuf); dn > 0 {
+					e.enqueueQUICPacket(session, deobfsBuf[:dn])
+				}
+			} else {
+				e.enqueueQUICPacket(session, raw)
+			}
+			l.mu.Unlock()
+			continue
 		}
+
+		snapshot := l.snapshot.Load()
+		var payload []byte
+		var usedObfs *tlsinbound.SalamanderObfuscator
+		var session *quicSession
+		var chunks []tlsinbound.QUICCryptoChunk
+		var qErr error
+
+		switch snapshot.obfsMode {
+		case "required":
+			dn := 0
+			if snapshot.obfs != nil {
+				dn = snapshot.obfs.DeobfuscateTo(raw, deobfsBuf)
+			}
+			if dn <= 0 {
+				if l.guard != nil {
+					l.guard.recordFailure(peerIP, now)
+				}
+				l.mu.Unlock()
+				continue
+			}
+			payload = deobfsBuf[:dn]
+			usedObfs = snapshot.obfs
+			session = l.lookupMigratedSessionLocked(payload, port, conn, source, true)
+			if session == nil {
+				_, chunks, qErr = tlsinbound.ExtractQUICInitialCrypto(payload)
+			}
+		case "compat":
+			// First try plaintext QUIC migration, then Salamander-obfuscated migration.
+			session = l.lookupMigratedSessionLocked(raw, port, conn, source, false)
+			if session != nil {
+				payload = raw
+			} else if snapshot.obfs != nil {
+				if dn := snapshot.obfs.DeobfuscateTo(raw, deobfsBuf); dn > 0 {
+					if m := l.lookupMigratedSessionLocked(deobfsBuf[:dn], port, conn, source, true); m != nil {
+						session = m
+						payload = deobfsBuf[:dn]
+						usedObfs = snapshot.obfs
+					}
+				}
+			}
+			if session == nil {
+				_, chunks, qErr = tlsinbound.ExtractQUICInitialCrypto(raw)
+				if qErr == nil {
+					payload = raw
+				} else if snapshot.obfs != nil {
+					if dn := snapshot.obfs.DeobfuscateTo(raw, deobfsBuf); dn > 0 {
+						_, chunks, qErr = tlsinbound.ExtractQUICInitialCrypto(deobfsBuf[:dn])
+						if qErr == nil {
+							payload = deobfsBuf[:dn]
+							usedObfs = snapshot.obfs
+						}
+					}
+				}
+			}
+		default:
+			payload = raw
+			session = l.lookupMigratedSessionLocked(payload, port, conn, source, false)
+			if session == nil {
+				_, chunks, qErr = tlsinbound.ExtractQUICInitialCrypto(payload)
+			}
+		}
+
 		if session != nil {
-			e.enqueueQUICPacket(session, buffer[:n])
+			e.enqueueQUICPacket(session, payload)
 			l.mu.Unlock()
 			continue
 		}
 
 		// Anti-scanning classification path: only valid QUIC v1/v2 Initial packets are examined.
 		// Invalid/garbage UDP probes and forged 1-RTT packets with unknown DCIDs are silently dropped.
-		_, chunks, qErr := tlsinbound.ExtractQUICInitialCrypto(buffer[:n])
-		if qErr != nil {
+		if qErr != nil || len(payload) == 0 {
+			if l.guard != nil {
+				l.guard.recordFailure(peerIP, now)
+			}
 			l.mu.Unlock()
 			continue
 		}
 
-		peerIP := source.Addr().String()
 		p := l.pending[key]
+		if p != nil && p.obfs != usedObfs {
+			l.dropPendingLocked(key)
+			p = nil
+		}
 		if p == nil {
 			if len(l.pending) >= maxQUICPendingHandshakes || l.pendingPeers[peerIP] >= maxQUICPendingPerPeer {
 				l.mu.Unlock()
 				continue
 			}
-			p = &quicPendingHandshake{created: now, peerIP: peerIP}
+			p = &quicPendingHandshake{created: now, peerIP: peerIP, obfs: usedObfs}
 			l.pending[key] = p
 			l.pendingPeers[peerIP]++
 		}
 
-		if len(p.packets) >= maxQUICPendingPackets || p.bytes+n > maxQUICPendingBytes {
+		if len(p.packets) >= maxQUICPendingPackets || p.bytes+len(payload) > maxQUICPendingBytes {
 			l.dropPendingLocked(key)
 			l.mu.Unlock()
 			continue
@@ -474,13 +595,16 @@ func (e *Engine) readQUICPort(l *quicInboundListener, port int, conn *net.UDPCon
 			l.mu.Unlock()
 			continue
 		}
-		pktCopy := append([]byte(nil), buffer[:n]...)
+		pktCopy := append([]byte(nil), payload...)
 		p.packets = append(p.packets, pktCopy)
-		p.bytes += n
+		p.bytes += len(payload)
 
 		name, complete, parseErr := tlsinbound.ParseQUICClientHelloSNI(p.cryptoBuf.ContiguousPrefix())
 		if parseErr != nil {
 			l.dropPendingLocked(key)
+			if l.guard != nil {
+				l.guard.recordFailure(peerIP, now)
+			}
 			l.mu.Unlock()
 			continue
 		}
@@ -491,16 +615,22 @@ func (e *Engine) readQUICPort(l *quicInboundListener, port int, conn *net.UDPCon
 
 		// Handshake ClientHello complete: remove pending state and match against authorized SNI table.
 		packets := p.packets
+		sessionObfs := p.obfs
 		l.dropPendingLocked(key)
 
-		snapshot := l.snapshot.Load()
 		cfg := snapshot.config
 		if name == "" && cfg.RejectEmptySni {
+			if l.guard != nil {
+				l.guard.recordFailure(peerIP, now)
+			}
 			l.mu.Unlock()
 			continue
 		}
 		allow := tlsinbound.Config{AllowedSNI: cfg.AllowedSni}
 		if name != "" && !allow.Allows(name) {
+			if l.guard != nil {
+				l.guard.recordFailure(peerIP, now)
+			}
 			l.mu.Unlock()
 			continue
 		}
@@ -508,7 +638,14 @@ func (e *Engine) readQUICPort(l *quicInboundListener, port int, conn *net.UDPCon
 		if selected == nil && !snapshot.claimed[name] {
 			selected = snapshot.routes[cfg.DefaultRuleId]
 		}
-		if selected == nil || selected.ctx.Err() != nil || !selected.account.valid() || len(l.sessions) >= 65536 {
+		if selected == nil {
+			if l.guard != nil && !snapshot.claimed[name] {
+				l.guard.recordFailure(peerIP, now)
+			}
+			l.mu.Unlock()
+			continue
+		}
+		if selected.ctx.Err() != nil || !selected.account.valid() || len(l.sessions) >= 65536 {
 			l.mu.Unlock()
 			continue
 		}
@@ -550,6 +687,7 @@ func (e *Engine) readQUICPort(l *quicInboundListener, port int, conn *net.UDPCon
 		session = &quicSession{
 			listener:     l,
 			route:        selected,
+			obfs:         sessionObfs,
 			peerAddr:     source.Addr(),
 			peerIP:       peerIP,
 			activePort:   port,
@@ -643,6 +781,10 @@ func (e *Engine) runQUICSession(s *quicSession) {
 		downBudget := newUDPBudget(a, route.runtime.limiter, s.rate)
 		defer downBudget.flush()
 		buf := make([]byte, maxDatagram)
+		var obfsOut []byte
+		if s.obfs != nil {
+			obfsOut = make([]byte, maxDatagram+tlsinbound.SalamanderSaltLen)
+		}
 		for {
 			n, err := target.Read(buf)
 			if err != nil {
@@ -663,15 +805,25 @@ func (e *Engine) runQUICSession(s *quicSession) {
 				continue
 			}
 			rt := s.reply.Load()
-			written, err := rt.conn.WriteToUDPAddrPort(buf[:n], rt.source)
-			if written < n {
-				downBudget.refund(n - written)
+			outPayload := buf[:n]
+			if s.obfs != nil {
+				m := s.obfs.ObfuscateTo(buf[:n], obfsOut)
+				if m <= 0 {
+					downBudget.refund(n)
+					continue
+				}
+				outPayload = obfsOut[:m]
 			}
+			written, err := rt.conn.WriteToUDPAddrPort(outPayload, rt.source)
 			if err != nil {
+				downBudget.refund(n)
 				return
 			}
-			count.Add(int64(written))
-			targetTraffic.Add(int64(written))
+			if written < len(outPayload) {
+				downBudget.refund(max(0, n-written))
+			}
+			count.Add(int64(n))
+			targetTraffic.Add(int64(n))
 			if s.activeFlag.Load() == 0 {
 				s.activeFlag.Store(1)
 			}

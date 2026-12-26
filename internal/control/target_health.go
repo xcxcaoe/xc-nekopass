@@ -150,14 +150,16 @@ func acceptRuleTargetHealth(ctx context.Context, tx pgx.Tx, nodeID int64, r *pb.
 		status := normalizeTargetHealthStatus(t.Status)
 		code := truncate(strings.TrimSpace(t.ErrorCode), 64)
 		msg := truncate(strings.TrimSpace(t.ErrorMessage), 400)
+		tlsWarn := truncate(strings.TrimSpace(t.TlsWarning), 64)
+		certSubj := truncate(strings.TrimSpace(t.TlsCertSubject), 160)
 		latency := max(int32(0), min(t.LatencyMs, 600000))
 		checkedAt := batchStarted
 		if t.CheckedUnix > 0 {
 			checkedAt = time.Unix(t.CheckedUnix, 0).UTC()
 		}
 		_, err := tx.Exec(ctx, `
-			INSERT INTO rule_target_health(rule_id, node_id, target, status, error_code, error_message, latency_ms, checked_at, updated_at)
-			SELECT r.id, $2, $3, $4, $5, $6, $7, $8, now()
+			INSERT INTO rule_target_health(rule_id, node_id, target, status, error_code, error_message, latency_ms, tls_warning, tls_cert_subject, checked_at, updated_at)
+			SELECT r.id, $2, $3, $4, $5, $6, $7, $8, $9, $10, now()
 			FROM rules r
 			WHERE r.id = $1
 			ON CONFLICT (rule_id, node_id, target) DO UPDATE
@@ -165,9 +167,11 @@ func acceptRuleTargetHealth(ctx context.Context, tx pgx.Tx, nodeID int64, r *pb.
 				error_code = EXCLUDED.error_code,
 				error_message = EXCLUDED.error_message,
 				latency_ms = EXCLUDED.latency_ms,
+				tls_warning = EXCLUDED.tls_warning,
+				tls_cert_subject = EXCLUDED.tls_cert_subject,
 				checked_at = EXCLUDED.checked_at,
 				updated_at = now()`,
-			ruleID, nodeID, t.Target, status, code, msg, latency, checkedAt)
+			ruleID, nodeID, t.Target, status, code, msg, latency, tlsWarn, certSubj, checkedAt)
 		return err
 	}
 
@@ -212,18 +216,21 @@ type ruleTargetCheckInput struct {
 	EgressGroupID  int64    `json:"egress_group_id"`
 	Protocol       string   `json:"protocol"`
 	SharedSNI      bool     `json:"shared_sni"`
+	SNI            string   `json:"sni"`
 	Targets        []string `json:"targets"`
 }
 
 type ruleTargetHealthItem struct {
-	Target       string `json:"target"`
-	Status       string `json:"status"`
-	ErrorCode    string `json:"error_code"`
-	ErrorMessage string `json:"error_message"`
-	LatencyMs    int32  `json:"latency_ms"`
-	CheckedAt    string `json:"checked_at,omitempty"`
-	NodeID       int64  `json:"node_id,omitempty"`
-	NodeName     string `json:"node_name,omitempty"`
+	Target         string `json:"target"`
+	Status         string `json:"status"`
+	ErrorCode      string `json:"error_code"`
+	ErrorMessage   string `json:"error_message"`
+	LatencyMs      int32  `json:"latency_ms"`
+	TLSWarning     string `json:"tls_warning,omitempty"`
+	TLSCertSubject string `json:"tls_cert_subject,omitempty"`
+	CheckedAt      string `json:"checked_at,omitempty"`
+	NodeID         int64  `json:"node_id,omitempty"`
+	NodeName       string `json:"node_name,omitempty"`
 }
 
 func summarizeTargetHealth(items []ruleTargetHealthItem) string {
@@ -384,14 +391,15 @@ func (s *Server) checkRuleTargets(w http.ResponseWriter, r *http.Request) {
 	// metadata and verify ownership if fields were not overridden.
 	if in.RuleID > 0 {
 		var ownerID, nid, igid, enid, egid int64
-		var protoName string
+		var protoName, firstSNI string
 		var targetsRaw []byte
 		var sharedSNI bool
 		err := s.Pool.QueryRow(ctx, `
 			SELECT user_id, COALESCE(node_id,0), COALESCE(ingress_group_id,0),
 				COALESCE(egress_node_id,0), COALESCE(egress_group_id,0), protocol, targets,
-				(tls_inbound_id IS NOT NULL OR (ingress_group_id IS NOT NULL AND listen_port=0 AND jsonb_array_length(sni_names)>0))
-			FROM rules WHERE id=$1`, in.RuleID).Scan(&ownerID, &nid, &igid, &enid, &egid, &protoName, &targetsRaw, &sharedSNI)
+				(tls_inbound_id IS NOT NULL OR (ingress_group_id IS NOT NULL AND listen_port=0 AND jsonb_array_length(sni_names)>0)),
+				COALESCE(sni_names->>0,'')
+			FROM rules WHERE id=$1`, in.RuleID).Scan(&ownerID, &nid, &igid, &enid, &egid, &protoName, &targetsRaw, &sharedSNI, &firstSNI)
 		if errors.Is(err, pgx.ErrNoRows) {
 			fail(w, 404, "规则不存在")
 			return
@@ -413,6 +421,9 @@ func (s *Server) checkRuleTargets(w http.ResponseWriter, r *http.Request) {
 		if in.Protocol == "" {
 			in.Protocol = protoName
 			in.SharedSNI = sharedSNI
+		}
+		if in.SNI == "" {
+			in.SNI = firstSNI
 		}
 		if len(in.Targets) == 0 {
 			_ = json.Unmarshal(targetsRaw, &in.Targets)
@@ -527,6 +538,7 @@ func (s *Server) checkRuleTargets(w http.ResponseWriter, r *http.Request) {
 			RequestId: Secret()[:24],
 			Protocol:  in.Protocol,
 			SharedSni: in.SharedSNI,
+			Sni:       strings.TrimSpace(in.SNI),
 			Targets:   toProbe,
 			RuleId:    in.RuleID,
 		}
@@ -551,14 +563,16 @@ func (s *Server) checkRuleTargets(w http.ResponseWriter, r *http.Request) {
 						ts = time.Unix(t.CheckedUnix, 0).UTC().Format(time.RFC3339)
 					}
 					probedMap[t.Target] = ruleTargetHealthItem{
-						Target:       t.Target,
-						Status:       normalizeTargetHealthStatus(t.Status),
-						ErrorCode:    t.ErrorCode,
-						ErrorMessage: t.ErrorMessage,
-						LatencyMs:    t.LatencyMs,
-						CheckedAt:    ts,
-						NodeID:       nodeID,
-						NodeName:     nodeName,
+						Target:         t.Target,
+						Status:         normalizeTargetHealthStatus(t.Status),
+						ErrorCode:      t.ErrorCode,
+						ErrorMessage:   t.ErrorMessage,
+						LatencyMs:      t.LatencyMs,
+						TLSWarning:     t.TlsWarning,
+						TLSCertSubject: t.TlsCertSubject,
+						CheckedAt:      ts,
+						NodeID:         nodeID,
+						NodeName:       nodeName,
 					}
 				}
 			}

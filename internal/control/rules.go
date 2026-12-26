@@ -418,7 +418,7 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
 		s.dbError(w, e)
 		return
 	}
-	rows, e := s.Pool.Query(r.Context(), `SELECT r.id,r.user_id,COALESCE(r.node_id,0) AS node_id,COALESCE(r.ingress_group_id,0) AS ingress_group_id,COALESCE(ig.name,'') AS ingress_group_name,COALESCE(r.egress_node_id,0) AS egress_node_id,COALESCE(r.egress_group_id,0) AS egress_group_id,COALESCE(eg.name,'') AS egress_group_name,COALESCE(en.name,'') AS egress_node_name,COALESCE(en.tunnel_protocol,'') AS egress_tunnel_protocol,r.protocol,COALESCE(n.listen_host,r.listen_host) AS listen_host,CASE WHEN r.ingress_group_id IS NOT NULL AND r.listen_port=0 THEN COALESCE(ig.ingress_tls_port,0) ELSE COALESCE(ti.port,r.listen_port) END AS listen_port,CASE WHEN r.protocol='udp' AND r.ingress_group_id IS NOT NULL AND r.listen_port=0 THEN COALESCE(ig.ingress_quic_hop_ports,'') WHEN r.protocol='udp' AND r.tls_inbound_id IS NOT NULL THEN COALESCE(ti.config->>'quic_hop_ports','') ELSE '' END AS quic_hop_ports,COALESCE(r.tls_inbound_id,0) AS tls_inbound_id,r.sni_names,r.tls_alpn,r.origin_tls,r.target_host,r.target_port,r.enabled,r.name,r.group_id,r.targets,r.balance,r.proxy_accept,r.proxy_send,r.proxy_trusted_cidrs,r.traffic_baseline,r.config_revision,u.rule_speed_bps/125000 AS speed_mbps,u.rule_ip_limit AS ip_limit,u.rule_connection_limit AS connection_limit,u.username,
+	rows, e := s.Pool.Query(r.Context(), `SELECT r.id,r.user_id,COALESCE(r.node_id,0) AS node_id,COALESCE(r.ingress_group_id,0) AS ingress_group_id,COALESCE(ig.name,'') AS ingress_group_name,COALESCE(r.egress_node_id,0) AS egress_node_id,COALESCE(r.egress_group_id,0) AS egress_group_id,COALESCE(eg.name,'') AS egress_group_name,COALESCE(en.name,'') AS egress_node_name,COALESCE(en.tunnel_protocol,'') AS egress_tunnel_protocol,r.protocol,COALESCE(n.listen_host,r.listen_host) AS listen_host,CASE WHEN r.ingress_group_id IS NOT NULL AND r.listen_port=0 THEN COALESCE(ig.ingress_tls_port,0) ELSE COALESCE(ti.port,r.listen_port) END AS listen_port,CASE WHEN r.protocol='udp' AND r.ingress_group_id IS NOT NULL AND r.listen_port=0 THEN COALESCE(ig.ingress_quic_hop_ports,'') WHEN r.protocol='udp' AND r.tls_inbound_id IS NOT NULL THEN COALESCE(ti.config->>'quic_hop_ports','') ELSE '' END AS quic_hop_ports,CASE WHEN r.protocol='udp' AND r.ingress_group_id IS NOT NULL AND r.listen_port=0 THEN COALESCE(ig.quic_obfs_mode,'off') WHEN r.protocol='udp' AND r.tls_inbound_id IS NOT NULL THEN COALESCE(ti.config->>'quic_obfs_mode','off') ELSE 'off' END AS quic_obfs_mode,CASE WHEN r.protocol='udp' AND r.ingress_group_id IS NOT NULL AND r.listen_port=0 THEN COALESCE(ig.quic_obfs_key,'') WHEN r.protocol='udp' AND r.tls_inbound_id IS NOT NULL THEN COALESCE(ti.config->>'quic_obfs_key','') ELSE '' END AS quic_obfs_key,COALESCE(r.tls_inbound_id,0) AS tls_inbound_id,r.sni_names,r.tls_alpn,r.origin_tls,r.target_host,r.target_port,r.enabled,r.name,r.group_id,r.targets,r.balance,r.proxy_accept,r.proxy_send,r.proxy_trusted_cidrs,r.traffic_baseline,r.config_revision,u.rule_speed_bps/125000 AS speed_mbps,u.rule_ip_limit AS ip_limit,u.rule_connection_limit AS connection_limit,u.username,
  CASE WHEN r.ingress_group_id IS NOT NULL THEN COALESCE(ig.name,'') ELSE COALESCE(n.name,'') END AS node_name,
  CASE WHEN r.ingress_group_id IS NOT NULL THEN COALESCE(NULLIF(ig.public_address,''), COALESCE((SELECT string_agg(COALESCE(NULLIF(mn.public_address,''),mn.name), ', ' ORDER BY mn.id) FROM node_group_members mm JOIN nodes mn ON mn.id=mm.node_id WHERE mm.group_id=r.ingress_group_id AND mm.role<>'disabled' AND mn.enabled AND mn.ingress_enabled),'')) ELSE COALESCE(n.public_address,'') END AS public_address,
  n.last_seen,COALESCE(n.sync_error,'') AS sync_error,COALESCE(n.applied_revision,0) AS applied_revision,
@@ -525,6 +525,8 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
     'error_code', agg.error_code,
     'error_message', agg.error_message,
     'latency_ms', agg.latency_ms,
+    'tls_warning', agg.tls_warning,
+    'tls_cert_subject', agg.tls_cert_subject,
     'checked_at', to_char(agg.checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
     'node_id', agg.node_id,
     'node_name', agg.node_name
@@ -537,6 +539,8 @@ func (s *Server) rules(w http.ResponseWriter, r *http.Request) {
     h.error_code,
     h.error_message,
     h.latency_ms,
+    h.tls_warning,
+    h.tls_cert_subject,
     h.checked_at,
     h.node_id,
     hn.name AS node_name
